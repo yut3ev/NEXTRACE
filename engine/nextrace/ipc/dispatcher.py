@@ -15,6 +15,7 @@ from nextrace.analysis.correlation_engine import synthesize_attack_chains
 from nextrace.analysis.csp_dom_auditor import audit_csp_policy
 from nextrace.analysis.cve_matcher import match_local_cves, query_live_osv_and_kev
 from nextrace.analysis.har_auditor import audit_har_passive
+from nextrace.analysis.finding_review import review_finding
 from nextrace.analysis.iac_auditor import audit_iac_files
 from nextrace.analysis.js_analyzer import analyze_js_bundles
 from nextrace.analysis.jwt_analyzer import analyze_jwts
@@ -877,7 +878,7 @@ class CommandDispatcher:
         finding_id = payload.get("finding_id")
         raw_status = payload.get("new_status")
         review_reason = payload.get("review_reason")
-        if not finding_id or not raw_status:
+        if not isinstance(finding_id, str) or not finding_id.strip() or not raw_status:
             raise IPCError("INVALID_ARGUMENTS", "finding_id and new_status are required")
         if not isinstance(review_reason, str) or not review_reason.strip():
             raise IPCError("INVALID_ARGUMENTS", "A non-empty review_reason is required")
@@ -887,17 +888,34 @@ class CommandDispatcher:
             new_status = FindingStatus(raw_status)
         except (TypeError, ValueError):
             raise IPCError("INVALID_ARGUMENTS", "Unsupported finding status") from None
+        if self.evidence_repo is None:
+            raise IPCError("UNAVAILABLE", "Evidence repository is required for analyst review")
 
-        finding = self.finding_repo.get(finding_id)
-        if finding is None:
-            raise IPCError("NOT_FOUND", "Finding does not exist")
-        if new_status == FindingStatus.VERIFIED and not finding.evidence_ids:
-            raise IPCError("EVIDENCE_REQUIRED", "A finding must have linked evidence before it can be verified")
+        try:
+            review_finding(
+                finding_id,
+                new_status,
+                review_reason,
+                finding_repo=self.finding_repo,
+                evidence_repo=self.evidence_repo,
+                audit_repo=self.audit_repo,
+                actual_behavior=payload.get("actual_behavior"),
+                expected_behavior=payload.get("expected_behavior"),
+                reproduction_steps_md=payload.get("reproduction_steps_md"),
+                remediation_md=payload.get("remediation_md"),
+                actor=str(payload.get("actor") or "analyst"),
+            )
+        except ValueError as error:
+            message = str(error)
+            code = "NOT_FOUND" if "does not exist" in message else (
+                "EVIDENCE_REQUIRED" if "evidence" in message.lower() or "reproducible steps" in message.lower()
+                or "actual and expected behavior" in message.lower() else "INVALID_REVIEW"
+            )
+            raise IPCError(code, message) from error
 
-        self.finding_repo.update_status(finding_id, new_status, review_reason.strip())
         updated = self.finding_repo.get(finding_id)
         if updated is None:
-            raise IPCError("INTERNAL_ERROR", "Finding disappeared after status update")
+            raise IPCError("INTERNAL_ERROR", "Finding disappeared after review")
         return updated.model_dump()
 
 
