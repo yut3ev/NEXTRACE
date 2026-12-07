@@ -21,6 +21,11 @@ A tool appearing in the manifest or registry is not proof that its operation can
 
 ## Confirmed blockers and risks
 
+### P0 — LocalLab backend also did not isolate child-process networking (patched on this branch)
+
+- The original `LocalLabEgressBackend` verified only that submitted IP addresses were loopback/private and then returned the original argv unchanged. It could not constrain redirects, secondary connections, or tool-initiated requests to those addresses.
+- This branch retains its private-address validation helper but makes `verify()` fail, so the orchestrator cannot mistake target validation for process-level isolation. Active subprocess scans remain blocked until an external lab firewall/network boundary is verified.
+
 ### P0 — Windows egress backend previously reported a false-positive enforcement state (patched on this branch)
 
 - The repository contained a `WindowsFirewallEgressBackend` whose `verify()` returned success after checking only that the process was elevated and `netsh.exe` existed. Its `wrap_argv()` returned the original child argv unchanged: it installed no firewall rule, no per-process filter, and no address allowlist.
