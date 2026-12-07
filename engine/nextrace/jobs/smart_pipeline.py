@@ -331,23 +331,52 @@ class SmartAssessmentPipeline:
                     live_audit_error = self.redactor.redact_text(str(exc))
                     self._emit(job.id, "warning", "STAGE_3_BUILT_IN_AUDIT_WARNING", f"Built-in live auditor error: {live_audit_error}")
 
-            # 3B: External adapters if egress policy is verified and binaries are installed
+            # 3B: External adapters run as a real dependency chain. Each stage
+            # consumes only the typed outputs of the previous stage; in particular,
+            # dnsx must never receive IP literals and Katana must receive HTTP(S) URLs.
+            active_tools_failed: List[str] = []
             if egress_decision.allowed:
                 orch = JobOrchestrator(
                     self.job_repo, self.scope_repo, self.asset_repo,
                     finding_repo=self.finding_repo, evidence_repo=self.evidence_repo, event_sink=self.event_sink,
                 )
-                discovered_hosts = sorted({
-                    a.canonical_value for a in self.asset_repo.list_by_program(program.id, ScopeStatus.IN_SCOPE)
-                    if a.asset_type in {AssetType.DOMAIN, AssetType.SUBDOMAIN, AssetType.IP}
-                }) or [canonical_host]
-                for tool_id, jtype in (("dnsx", JobType.DNS_RESOLUTION), ("httpx", JobType.WEB_PROBING), ("katana", JobType.CRAWL)):
+
+                def scoped_values(asset_types: set[AssetType]) -> List[str]:
+                    values: set[str] = set()
+                    for asset in self.asset_repo.list_by_program(program.id, ScopeStatus.IN_SCOPE):
+                        if asset.asset_type not in asset_types:
+                            continue
+                        value = asset.canonical_value
+                        if value and guard.evaluate(value).is_in_scope:
+                            values.add(value)
+                    return sorted(values)
+
+                stage_specs = (
+                    ("dnsx", JobType.DNS_RESOLUTION, {AssetType.DOMAIN, AssetType.SUBDOMAIN}, [canonical_host]),
+                    ("httpx", JobType.WEB_PROBING, {AssetType.DOMAIN, AssetType.SUBDOMAIN, AssetType.IP}, [canonical_host]),
+                    ("katana", JobType.CRAWL, {AssetType.URL}, []),
+                )
+                for tool_id, jtype, accepted_types, fallback_targets in stage_specs:
                     adapter = registry.adapters.get(tool_id)
-                    if adapter is not None and adapter.detect():
-                        child_job = Job(program_id=program.id, job_type=jtype, config_json={"timeout": 180, "rate_limit": 2})
-                        self.job_repo.create(child_job)
-                        orch.run_adapter_job_sync(child_job, adapter, discovered_hosts[:25])
+                    if adapter is None or not adapter.detect():
+                        continue
+                    stage_targets = scoped_values(accepted_types) or fallback_targets
+                    if not stage_targets:
+                        # No HTTP URL was produced by httpx, so crawling has no valid input.
+                        continue
+                    child_job = Job(
+                        program_id=program.id,
+                        job_type=jtype,
+                        config_json={"timeout": 180, "rate_limit": 2, "depth": 2},
+                        scope_snapshot_json={"rules": [r.model_dump() for r in rules]},
+                    )
+                    self.job_repo.create(child_job)
+                    child_status = orch.run_adapter_job_sync(child_job, adapter, stage_targets[:25])
+                    if child_status in {JobStatus.COMPLETED, JobStatus.PARTIAL}:
                         active_tools_ran.append(tool_id)
+                    else:
+                        active_tools_failed.append(f"{tool_id}:{child_status.value}")
+
 
             stages.append({
                 "stage": 3,
@@ -357,9 +386,13 @@ class SmartAssessmentPipeline:
                     f"Executed: {', '.join(active_tools_ran)} ({live_audit_findings} live candidate findings)."
                     if active_tools_ran
                     else (
-                        f"Built-in live auditor failed: {live_audit_error}"
-                        if live_audit_error
-                        else f"Fail-closed: {egress_decision.reason}"
+                        f"External stage failures: {', '.join(active_tools_failed)}"
+                        if active_tools_failed
+                        else (
+                            f"Built-in live auditor failed: {live_audit_error}"
+                            if live_audit_error
+                            else f"Fail-closed: {egress_decision.reason}"
+                        )
                     )
                 ),
             })
