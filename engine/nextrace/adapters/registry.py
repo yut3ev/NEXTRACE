@@ -160,6 +160,17 @@ class ToolRegistry:
         egress_enforced = egress_decision.enforcement not in {"preflight_only", "unavailable"}
         active_execution_allowed = execution_supported and egress_decision.allowed
 
+        gate_checks = {
+            "binary_installed": bool(installed),
+            "dedicated_adapter": bool(execution_supported),
+            "health_check": bool(healthy),
+            "egress_enforcement": bool(egress_decision.allowed),
+        }
+        readiness_blockers = [
+            key for key, passed in gate_checks.items() if not passed
+        ]
+        execution_readiness = "ready" if not readiness_blockers else "blocked"
+
         return {
             "id": tool_id,
             "title": tool_spec.get("title", tool_id),
@@ -187,6 +198,16 @@ class ToolRegistry:
                 "passive", "provider_dependent_passive", "passive_provider_dependent"
             },
             "active_execution_allowed": active_execution_allowed,
+            # Additive capability gate: UI/API consumers can distinguish a discovered
+            # binary from a tool that is actually safe and ready to execute.
+            "execution_readiness": execution_readiness,
+            "execution_gate": {
+                "checks": gate_checks,
+                "blockers": readiness_blockers,
+                "network_activity": network_activity,
+                "egress_backend": egress_decision.enforcement,
+                "egress_reason": egress_decision.reason,
+            },
             "execution_blocked_reason": (
                 "Dedicated execution adapter is not implemented"
                 if not execution_supported
