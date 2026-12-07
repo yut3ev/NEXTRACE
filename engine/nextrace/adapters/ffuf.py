@@ -11,6 +11,7 @@ from nextrace.adapters.base import ToolAdapter
 class FfufAdapter(ToolAdapter):
     MAX_WORDLIST_BYTES = 5 * 1024 * 1024
     MAX_WORDS = 5000
+    MAX_RESULTS = 1000
 
     def __init__(self, custom_path: str = None):
         super().__init__("ffuf", custom_path)
@@ -62,8 +63,9 @@ class FfufAdapter(ToolAdapter):
                 "-maxtime", str(min(config.get("timeout", 300), 900)), "-recursion", "false"]
         for target in targets:
             parsed = urlsplit(target if "://" in target else "https://" + target)
-            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
-                raise ValueError("ffuf targets must be valid HTTP(S) URLs without credentials")
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                    or parsed.username or parsed.password or parsed.query or parsed.fragment):
+                raise ValueError("ffuf targets must be HTTP(S) URLs without credentials, query, or fragment")
             base = target.rstrip("/")
             argv.extend(["-u", base + "/FUZZ"])
         return argv
@@ -74,7 +76,10 @@ class FfufAdapter(ToolAdapter):
         except (TypeError, json.JSONDecodeError):
             return []
         results, seen = [], set()
-        for row in payload.get("results", []) if isinstance(payload, dict) else []:
+        rows = payload.get("results", []) if isinstance(payload, dict) else []
+        if not isinstance(rows, list):
+            return []
+        for row in rows[:self.MAX_RESULTS]:
             url = row.get("url") if isinstance(row, dict) else None
             if not isinstance(url, str) or len(url) > 4096:
                 continue
