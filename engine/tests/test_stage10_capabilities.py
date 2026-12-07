@@ -18,7 +18,7 @@ from nextrace.ipc.dispatcher import CommandDispatcher
 from nextrace.ipc.protocol import IPCRequest
 from nextrace.osint.providers import OSINTAggregator
 from nextrace.scope.guard import ScopeGuard
-from nextrace.security.egress import LocalLabEgressBackend, NetworkEgressPolicy
+from nextrace.security.egress import LocalLabEgressBackend, NetworkEgressPolicy, WindowsFirewallEgressBackend
 from nextrace.security.secrets import SecretStore
 from nextrace.storage.database import Database
 from nextrace.storage.migrations import MigrationRunner
@@ -292,3 +292,27 @@ def test_local_lab_egress_backend_blocks_public_ips_and_allows_loopback(monkeypa
     dec = policy.evaluate("active_http")
     assert dec.allowed is True
     assert dec.enforcement == "local-lab-private-only"
+
+
+
+def test_windows_firewall_backend_fails_closed_until_process_policy_exists(monkeypatch):
+    backend = WindowsFirewallEgressBackend()
+    monkeypatch.setattr("nextrace.security.egress.os.name", "nt")
+    ok, reason = backend.verify()
+    assert ok is False
+    assert "not implemented" in reason
+    assert "fail-closed" in reason
+
+    with pytest.raises(RuntimeError, match="process-bound egress enforcement is not implemented"):
+        backend.wrap_argv(["httpx", "-u", "https://in-scope.example"], ["203.0.113.10"])
+
+
+def test_windows_firewall_backend_never_claims_admin_is_enforcement(monkeypatch):
+    from nextrace.security.egress import NetworkEgressPolicy
+
+    monkeypatch.setenv("NEXTRACE_EGRESS_BACKEND", "windows_firewall")
+    monkeypatch.setattr("nextrace.security.egress.os.name", "nt")
+    decision = NetworkEgressPolicy().evaluate("active_http")
+    assert decision.allowed is False
+    assert decision.enforcement == "unavailable"
+    assert "not implemented" in decision.reason
