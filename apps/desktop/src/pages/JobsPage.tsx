@@ -21,7 +21,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ program, jobs, onRefreshJobs
   const [preflightNotice, setPreflightNotice] = useState<string | null>(null);
   const [tools, setTools] = useState<ToolStatus[]>([]);
   const [stage, setStage] = useState("asset_discovery");
-  const [toolId, setToolId] = useState("subfinder");
+  const [toolId, setToolId] = useState("builtin_osint");
   const [reconTargets, setReconTargets] = useState("");
   const [reconConfig, setReconConfig] = useState("{}");
   const [runBusy, setRunBusy] = useState(false);
@@ -64,10 +64,10 @@ export const JobsPage: React.FC<JobsPageProps> = ({ program, jobs, onRefreshJobs
   }, [jobs, selectedJobId]);
 
   const stageTools: Record<string, string[]> = {
-    asset_discovery: ["subfinder", "dnsx"],
-    endpoint_discovery: ["httpx", "katana"],
+    asset_discovery: ["builtin_osint", "subfinder", "dnsx"],
+    endpoint_discovery: ["builtin_live_auditor", "httpx", "katana"],
     content_discovery: ["ffuf"],
-    vulnerability_checks: ["nuclei"],
+    vulnerability_checks: ["builtin_live_auditor", "nuclei"],
   };
 
   useEffect(() => {
@@ -242,14 +242,28 @@ export const JobsPage: React.FC<JobsPageProps> = ({ program, jobs, onRefreshJobs
             <option value="asset_discovery">Asset Discovery</option><option value="endpoint_discovery">Endpoint Discovery</option><option value="content_discovery">Content Discovery</option><option value="vulnerability_checks">Vulnerability Checks</option>
           </select></label>
           <label className="form-label">Adapter<select className="form-input" value={toolId} onChange={(event) => setToolId(event.target.value)}>
-            {stageTools[stage].map((id) => <option key={id} value={id}>{id}</option>)}
+            {stageTools[stage].map((id) => (
+              <option key={id} value={id}>
+                {id === "builtin_osint"
+                  ? "Built-in Passive OSINT Engine (Ready)"
+                  : id === "builtin_live_auditor"
+                    ? "Built-in Live Posture & Exposure Auditor (Ready)"
+                    : `${id} (External Binary)`}
+              </option>
+            ))}
           </select></label>
         </div>
         <textarea className="form-input" rows={4} placeholder={"example.com\napi.example.com"} value={reconTargets} onChange={(event) => setReconTargets(event.target.value)} disabled={!program || runBusy} aria-label="Recon targets" style={{ width: "100%", resize: "vertical", margin: "0.75rem 0" }} />
         <label className="form-label">Adapter configuration (JSON)
           <textarea className="form-input" rows={3} value={reconConfig} onChange={(event) => setReconConfig(event.target.value)} disabled={runBusy} aria-label="Adapter configuration" />
         </label>
-        {tools.length > 0 && (() => { const tool = tools.find((item) => item.id === toolId); return tool ? <div className="notice notice-warning" style={{ marginTop: "0.75rem" }}>{tool.active_execution_allowed ? "Adapter allowed by current policy." : tool.execution_blocked_reason || "Execution is fail-closed until egress enforcement is verified."}</div> : null; })()}
+        {toolId === "builtin_osint" || toolId === "builtin_live_auditor" ? (
+          <div className="notice notice-success" style={{ marginTop: "0.75rem" }}>
+            Built-in Python Engine ready — no external binaries required. Runs asynchronously with live event streaming under ScopeGuard.
+          </div>
+        ) : (
+          tools.length > 0 && (() => { const tool = tools.find((item) => item.id === toolId); return tool ? <div className="notice notice-warning" style={{ marginTop: "0.75rem" }}>{tool.active_execution_allowed ? "Adapter allowed by current policy." : tool.execution_blocked_reason || "Execution is fail-closed until egress enforcement is verified."}</div> : null; })()
+        )}
         <div style={{ display: "flex", flexWrap: "wrap", gap: "0.75rem", marginTop: "0.75rem" }}>
           <button className="btn btn-primary" onClick={handleReconRun} disabled={!program || runBusy || preflightBusy || !reconTargets.trim()}>{runBusy ? "Running…" : "Run Recon Job"}</button>
         </div>

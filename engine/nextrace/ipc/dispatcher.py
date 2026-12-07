@@ -161,6 +161,7 @@ class CommandDispatcher:
             "intel.sync_osv_kev": self._cmd_intel_sync_osv_kev,
             "egress.status": self._cmd_egress_status,
             "pipeline.run": self._cmd_pipeline_run,
+            "pipeline.run_async": self._cmd_pipeline_run_async,
             "pipeline.summary": self._cmd_pipeline_summary,
             "planner.plan": self._cmd_planner_plan,
             "jobs.list": self._cmd_jobs_list,
@@ -520,10 +521,10 @@ class CommandDispatcher:
             raise IPCError("INVALID_ARGUMENTS", "config must be an object")
         stage = payload.get("stage")
         stage_tools = {
-            "asset_discovery": {"subfinder", "dnsx"},
-            "endpoint_discovery": {"httpx", "katana"},
+            "asset_discovery": {"builtin_osint", "subfinder", "dnsx"},
+            "endpoint_discovery": {"builtin_live_auditor", "httpx", "katana"},
             "content_discovery": {"ffuf"},
-            "vulnerability_checks": {"nuclei"},
+            "vulnerability_checks": {"builtin_live_auditor", "nuclei"},
         }
         if stage is not None and (not isinstance(stage, str) or stage not in stage_tools):
             raise IPCError("INVALID_ARGUMENTS", "stage must be asset_discovery, endpoint_discovery, content_discovery, or vulnerability_checks")
@@ -533,6 +534,10 @@ class CommandDispatcher:
                 raise IPCError("INVALID_ARGUMENTS", "Invalid target value")
             if target.strip() not in targets:
                 targets.append(target.strip())
+
+        if tool_id in {"builtin_osint", "builtin_live_auditor"}:
+            return self._launch_builtin_recon_job(program_id, tool_id, stage or ("asset_discovery" if tool_id == "builtin_osint" else "vulnerability_checks"), targets, config)
+
         from nextrace.adapters.registry import ToolRegistry
         manifest = Path(__file__).resolve().parents[3] / "config" / "tool-manifest.yaml"
         if not manifest.exists():
@@ -565,6 +570,111 @@ class CommandDispatcher:
         self.job_repo.update_config(job.id, job.config_json)
 
         return self._launch_existing_job(job, adapter, targets)
+
+    def _launch_builtin_recon_job(
+        self,
+        program_id: str,
+        tool_id: str,
+        stage: str,
+        targets: List[str],
+        config: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Runs NEXTRACE's built-in Python OSINT or Live Posture Auditor asynchronously as a real Job."""
+        rules = self.scope_repo.list_by_program(program_id)
+        guard = ScopeGuard(rules)
+        job_type = JobType.SUBDOMAIN_DISCOVERY if tool_id == "builtin_osint" else JobType.VERIFICATION
+        job = Job(
+            program_id=program_id,
+            job_type=job_type,
+            status=JobStatus.QUEUED,
+            config_json={**config, "tool_id": tool_id, "recon_stage": stage, "target_snapshot": list(targets)},
+            scope_snapshot_json={"rules": [r.model_dump() for r in rules]},
+        )
+        self.job_repo.create(job)
+
+        def emit(level: str, event_type: str, msg: str, details: Optional[Dict[str, Any]] = None) -> None:
+            ev = JobEvent(
+                job_id=job.id,
+                level=level,
+                event_type=event_type,
+                message_safe=RedactionEngine().redact_text(msg)[:400],
+                details_redacted_json=details or {},
+            )
+            self.job_repo.record_event(ev)
+            if self.event_sink:
+                try:
+                    self.event_sink(ev.model_dump())
+                except Exception:
+                    pass
+
+        def worker() -> None:
+            try:
+                self.job_repo.update_status(job.id, JobStatus.RUNNING)
+                emit("info", "BUILTIN_JOB_STARTED", f"Started built-in {tool_id} across {len(targets)} target(s).")
+                discovered = 0
+                findings_total = 0
+                errors = 0
+                for target in targets:
+                    decision = guard.evaluate(target)
+                    if not decision.is_in_scope:
+                        emit("warning", "SCOPE_DENIAL", f"Skipped out-of-scope target: {decision.canonical_host}")
+                        continue
+                    try:
+                        if tool_id == "builtin_osint":
+                            store = self._get_secret_store() if (self._secret_store is not None or self.database is not None) else None
+                            agg = OSINTAggregator(self.asset_repo, secret_store=store)
+                            ready = [p["id"] for p in agg.list_providers() if p["ready"]]
+                            res = agg.query(program_id, decision.canonical_host, guard, ready, persist=True)
+                            discovered += int(res.get("persisted_count", 0))
+                            emit(
+                                "info",
+                                "BUILTIN_OSINT_DONE",
+                                f"OSINT on {decision.canonical_host}: {res.get('persisted_count', 0)} in-scope assets persisted.",
+                                {"providers": ready, "persisted": res.get("persisted_count", 0)},
+                            )
+                        else:
+                            auditor = LiveSecurityAuditor(
+                                scope_guard=guard,
+                                asset_repo=self.asset_repo,
+                                finding_repo=self.finding_repo,
+                                evidence_repo=self._get_evidence_repo(),
+                                allow_private_networks=bool(config.get("allow_private_networks", False)),
+                            )
+                            res = auditor.audit_url(program_id, target)
+                            discovered += len(res.get("discovered_paths", [])) + len(res.get("technologies", []))
+                            findings_total += int(res.get("finding_count", 0))
+                            emit(
+                                "info",
+                                "BUILTIN_AUDIT_DONE",
+                                f"Live audit on {res['target_url']} (HTTP {res['status_code']}): {res['finding_count']} candidate findings, {len(res['technologies'])} tech.",
+                                {"status_code": res["status_code"], "findings": res["finding_count"], "technologies": res["technologies"]},
+                            )
+                    except Exception as exc:
+                        errors += 1
+                        emit("error", "BUILTIN_TARGET_ERROR", f"Target '{target}' error: {exc}")
+
+                summary = {
+                    "tool_id": tool_id,
+                    "targets_count": len(targets),
+                    "discovered_count": discovered,
+                    "candidate_findings": findings_total,
+                    "errors": errors,
+                }
+                final_status = JobStatus.FAILED if (errors == len(targets) and findings_total == 0 and discovered == 0) else JobStatus.COMPLETED
+                self.job_repo.update_status(job.id, final_status, summary_json=summary)
+                emit("info", "BUILTIN_JOB_FINISHED", f"Built-in {tool_id} finished ({final_status.value}): {discovered} discoveries, {findings_total} candidate findings.", summary)
+            except Exception as exc:
+                self.job_repo.update_status(job.id, JobStatus.FAILED, error_code="BUILTIN_ERROR", summary_json={"error": str(exc)})
+                emit("error", "BUILTIN_JOB_FAILED", f"Built-in {tool_id} failed: {exc}")
+            finally:
+                with self._job_threads_lock:
+                    self._job_threads.pop(job.id, None)
+
+        thread = threading.Thread(target=worker, daemon=True, name=f"nextrace-builtin-{job.id[:8]}")
+        with self._job_threads_lock:
+            self._job_threads[job.id] = thread
+        thread.start()
+        return job.model_dump()
 
     def _launch_existing_job(self, job: Job, adapter: Any, targets: List[str]) -> Dict[str, Any]:
         self.job_repo.update_status(job.id, JobStatus.QUEUED)
@@ -1559,6 +1669,75 @@ class CommandDispatcher:
             f"Completed Smart Assessment Pipeline on '{result['target']}' ({result['intelligence']['counts']['in_scope_assets']} in-scope assets)",
         )
         return result
+
+    def _cmd_pipeline_run_async(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Launches SmartAssessmentPipeline in a background thread and streams live stage events over SSE."""
+        program_id = payload.get("program_id")
+        target = payload.get("target")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        program = self.program_repo.get(program_id)
+        if program is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if not isinstance(target, str) or not target.strip() or len(target.strip()) > 253:
+            raise IPCError("INVALID_ARGUMENTS", "A valid in-scope target domain or host is required")
+
+        # Validate scope synchronously so out-of-scope errors return immediately
+        guard = ScopeGuard(self.scope_repo.list_by_program(program_id))
+        decision = guard.evaluate(target.strip())
+        if not decision.is_in_scope:
+            raise IPCError("SCOPE_DENIED", f"Target '{target.strip()}' is outside program scope: {decision.denial_reason or 'No matching include rule'}")
+
+        providers = payload.get("osint_providers")
+        store = self._get_secret_store() if (self._secret_store is not None or self.database is not None) else None
+        ev_repo = self._get_evidence_repo() if (self.database is not None or self.evidence_repo is not None) else None
+        include_active = bool(
+            payload.get("include_active", False)
+            or payload.get("run_live_audit", False)
+            or payload.get("mode") == "full_authorized"
+        )
+
+        def worker() -> None:
+            try:
+                pipeline = SmartAssessmentPipeline(
+                    scope_repo=self.scope_repo,
+                    asset_repo=self.asset_repo,
+                    job_repo=self.job_repo,
+                    finding_repo=self.finding_repo,
+                    evidence_repo=ev_repo,
+                    secret_store=store,
+                    event_sink=self.event_sink,
+                )
+                result = pipeline.run(
+                    program,
+                    target.strip(),
+                    osint_providers=[] if payload.get("run_osint") is False else providers,
+                    include_active=include_active,
+                    active_approved=bool(payload.get("active_approved", False)),
+                    run_subfinder=bool(payload.get("run_subfinder", True)),
+                    allow_private_networks=bool(payload.get("allow_private_networks", False)),
+                    use_live_osv=bool(payload.get("use_live_osv", False)),
+                )
+                if self.event_sink:
+                    self.event_sink({
+                        "job_id": result["job_id"],
+                        "level": "info",
+                        "event_type": "PIPELINE_FINISHED",
+                        "message_safe": f"Smart Assessment Pipeline completed for {result['target']}",
+                        "details_redacted_json": result,
+                    })
+            except Exception as exc:
+                if self.event_sink:
+                    self.event_sink({
+                        "job_id": "pipeline",
+                        "level": "error",
+                        "event_type": "PIPELINE_FAILED",
+                        "message_safe": RedactionEngine().redact_text(str(exc)),
+                        "details_redacted_json": {"error": RedactionEngine().redact_text(str(exc))},
+                    })
+
+        threading.Thread(target=worker, daemon=True, name="nextrace-pipeline-async").start()
+        return {"started": True, "target": decision.canonical_host, "program_id": program_id}
 
     def _cmd_pipeline_summary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         program_id = payload.get("program_id")
