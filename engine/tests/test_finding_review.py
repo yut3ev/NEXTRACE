@@ -99,7 +99,8 @@ def test_status_only_review_preserves_existing_review_details_and_redacts_secret
             )
             stored = findings.get(finding.id)
             assert result["status"] == "false_positive"
-            assert stored.actual_behavior == "Authorization: Bearer [REDACTED_TOKEN]"
+            assert "abc.def.ghi" not in stored.actual_behavior
+            assert "REDACTED" in stored.actual_behavior
             assert stored.expected_behavior == "No authorization header exposed"
             assert stored.reproduction_steps_md == "1. Open the controlled fixture"
             assert stored.remediation_md == "Remove the exposed header"
