@@ -19,6 +19,7 @@ from nextrace.ipc.protocol import IPCRequest
 from nextrace.osint.providers import OSINTAggregator
 from nextrace.scope.guard import ScopeGuard
 from nextrace.security.egress import LocalLabEgressBackend, NetworkEgressPolicy, WindowsFirewallEgressBackend
+from nextrace.adapters.registry import ToolRegistry
 from nextrace.security.secrets import SecretStore
 from nextrace.storage.database import Database
 from nextrace.storage.migrations import MigrationRunner
@@ -319,3 +320,34 @@ def test_windows_firewall_backend_never_claims_admin_is_enforcement(monkeypatch)
     assert decision.allowed is False
     assert decision.enforcement == "unavailable"
     assert "not implemented" in decision.reason
+
+
+
+def test_tool_registry_exposes_additive_execution_capability_gate(tmp_path):
+    manifest = tmp_path / "tool-manifest.yaml"
+    manifest.write_text(
+        "tools:\\n"
+        "  - id: custom-discovery\\n"
+        "    title: Custom Discovery\\n"
+        "    executable: nextrace-tool-that-does-not-exist\\n"
+        "    capability: custom_discovery\\n"
+        "    network_activity: provider_dependent_passive\\n",
+        encoding="utf-8",
+    )
+    registry = ToolRegistry(manifest)
+    status = registry.get_tool_status("custom-discovery")
+
+    assert status["status"] == "missing"
+    assert status["execution_readiness"] == "blocked"
+    assert status["execution_gate"]["checks"] == {
+        "binary_installed": False,
+        "dedicated_adapter": False,
+        "health_check": False,
+        "egress_enforcement": True,
+    }
+    assert set(status["execution_gate"]["blockers"]) == {
+        "binary_installed", "dedicated_adapter", "health_check"
+    }
+    # Existing API fields remain present for backwards compatibility.
+    assert status["execution_supported"] is False
+    assert status["active_execution_allowed"] is False
