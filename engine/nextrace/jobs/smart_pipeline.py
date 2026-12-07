@@ -13,6 +13,7 @@ import ipaddress
 from pathlib import Path
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence
+from urllib.parse import urlsplit
 
 from nextrace.adapters.registry import ToolRegistry
 from nextrace.analysis.correlation_engine import synthesize_attack_chains
@@ -191,6 +192,7 @@ class SmartAssessmentPipeline:
         run_subfinder: bool = True,
         allow_private_networks: bool = False,
         use_live_osv: bool = False,
+        path_discovery_config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         clean_target = target.strip().lower()
         rules = self.scope_repo.list_by_program(program.id)
@@ -376,6 +378,56 @@ class SmartAssessmentPipeline:
                         active_tools_ran.append(tool_id)
                     else:
                         active_tools_failed.append(f"{tool_id}:{child_status.value}")
+
+                # Optional content discovery is deliberately opt-in and runs one
+                # prevalidated base URL per ffuf job (the adapter rejects batches).
+                if path_discovery_config is not None:
+                    ffuf_adapter = registry.adapters.get("ffuf")
+                    if ffuf_adapter is None or not ffuf_adapter.detect():
+                        active_tools_failed.append("ffuf:adapter_unavailable")
+                    elif not isinstance(path_discovery_config, dict):
+                        active_tools_failed.append("ffuf:invalid_config_type")
+                    elif set(path_discovery_config) - {"wordlist_path", "rate_limit", "timeout"}:
+                        active_tools_failed.append("ffuf:unsupported_config_keys")
+                    else:
+                        ffuf_targets = []
+                        for value in scoped_values({AssetType.URL}):
+                            if len(ffuf_targets) >= 10:
+                                break
+                            try:
+                                parsed_target = urlsplit(value)
+                                if (parsed_target.scheme not in ("http", "https")
+                                        or not parsed_target.hostname
+                                        or parsed_target.username or parsed_target.password):
+                                    continue
+                            except ValueError:
+                                continue
+                            if guard.evaluate(value).is_in_scope and value not in ffuf_targets:
+                                ffuf_targets.append(value)
+                        if not ffuf_targets:
+                            active_tools_failed.append("ffuf:no_scoped_url_targets")
+                        else:
+                            ffuf_config = {
+                                "timeout": path_discovery_config.get("timeout", 300),
+                                "rate_limit": path_discovery_config.get("rate_limit", 1),
+                                "wordlist_path": path_discovery_config.get("wordlist_path"),
+                            }
+                            for ffuf_target in ffuf_targets:
+                                child_job = Job(
+                                    program_id=program.id,
+                                    job_type=JobType.FUZZING,
+                                    config_json=ffuf_config,
+                                    scope_snapshot_json={"rules": [r.model_dump() for r in rules]},
+                                )
+                                self.job_repo.create(child_job)
+                                child_status = orch.run_adapter_job_sync(
+                                    child_job, ffuf_adapter, [ffuf_target]
+                                )
+                                if child_status in {JobStatus.COMPLETED, JobStatus.PARTIAL}:
+                                    if "ffuf" not in active_tools_ran:
+                                        active_tools_ran.append("ffuf")
+                                else:
+                                    active_tools_failed.append(f"ffuf:{child_status.value}")
 
 
             stages.append({
