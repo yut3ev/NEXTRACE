@@ -9,7 +9,6 @@ fails, active tools remain blocked.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import ctypes
 import ipaddress
 import os
 from pathlib import Path
@@ -110,11 +109,11 @@ class LinuxSystemdEgressBackend:
 
 @dataclass(frozen=True)
 class LocalLabEgressBackend:
-    """Explicit opt-in local-lab backend (NEXTRACE_EGRESS_BACKEND=local_lab).
+    """Address-validation helper for local lab targets; not a process firewall.
 
-    Permits active adapters ONLY when every resolved target IP is strictly
-    loopback (127.0.0.0/8, ::1) or RFC1918 private lab space. Any public IP
-    causes an immediate fail-closed ValueError.
+    The helper rejects public target addresses, but cannot constrain redirects,
+    secondary connections, or tool-initiated requests. It is therefore never
+    accepted by NetworkEgressPolicy as an execution boundary.
     """
 
     name: str = "local-lab-private-only"
@@ -156,8 +155,6 @@ class WindowsFirewallEgressBackend:
     """
 
     name: str = "windows-firewall-not-implemented"
-    netsh_binary: str = "netsh"
-
     def verify(self) -> tuple[bool, str]:
         if os.name != "nt":
             return False, "Windows Firewall backend is only available on Windows"
