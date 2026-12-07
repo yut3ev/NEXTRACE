@@ -544,6 +544,33 @@ class FindingRepository:
                 (new_status.value, review_reason, now, verified_at, finding_id),
             )
 
+    def update_review(
+        self,
+        finding_id: str,
+        new_status: FindingStatus,
+        review_reason: str,
+        actual_behavior: Optional[str] = None,
+        expected_behavior: Optional[str] = None,
+        reproduction_steps_md: Optional[str] = None,
+        remediation_md: Optional[str] = None,
+    ) -> None:
+        """Persist analyst review details atomically with the finding status."""
+        now = utc_now_iso()
+        verified_at = now if new_status == FindingStatus.VERIFIED else None
+        with self.db.transaction() as cur:
+            cur.execute(
+                """
+                UPDATE findings SET status = ?, review_reason = ?, actual_behavior = ?,
+                    expected_behavior = ?, reproduction_steps_md = ?, remediation_md = ?,
+                    updated_at = ?, verified_at = COALESCE(?, verified_at)
+                WHERE id = ?;
+                """,
+                (new_status.value, review_reason, actual_behavior, expected_behavior,
+                 reproduction_steps_md, remediation_md, now, verified_at, finding_id),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("Finding does not exist")
+
 
 class SettingsRepository:
     def __init__(self, db: Database):
