@@ -10,10 +10,14 @@ from nextrace.ai.consent_pipeline import ConsentPipeline
 from nextrace.ai.gemini_provider import GeminiProvider
 from nextrace.analysis.api_deep_auditor import audit_api_schema_deep
 from nextrace.analysis.correlation_engine import synthesize_attack_chains
+from nextrace.analysis.csp_dom_auditor import audit_csp_policy
 from nextrace.analysis.cve_matcher import match_local_cves, query_live_osv_and_kev
 from nextrace.analysis.har_auditor import audit_har_passive
+from nextrace.analysis.iac_auditor import audit_iac_files
 from nextrace.analysis.js_analyzer import analyze_js_bundles
 from nextrace.analysis.jwt_analyzer import analyze_jwts
+from nextrace.analysis.oauth_logic_auditor import audit_oauth_and_business_logic_har
+from nextrace.analysis.sast_analyzer import analyze_source_sast
 from nextrace.analysis.surface_graph import build_attack_surface_graph
 from nextrace.analysis.tech_fingerprint import fingerprint_from_har
 from nextrace.analysis.tls_dns_auditor import audit_tls_posture, inspect_cname_takeover_candidates
@@ -136,6 +140,10 @@ class CommandDispatcher:
             "analysis.api_deep_audit": self._cmd_analysis_api_deep_audit,
             "analysis.attack_chains": self._cmd_analysis_attack_chains,
             "analysis.cname_takeover": self._cmd_analysis_cname_takeover,
+            "analysis.sast_offline": self._cmd_analysis_sast_offline,
+            "analysis.iac_audit": self._cmd_analysis_iac_audit,
+            "analysis.oauth_logic_audit": self._cmd_analysis_oauth_logic_audit,
+            "analysis.csp_audit": self._cmd_analysis_csp_audit,
             "lab.auth_compare": self._cmd_lab_auth_compare,
             "lab.auth_matrix_batch": self._cmd_lab_auth_matrix_batch,
             "audit.live_posture": self._cmd_audit_live_posture,
@@ -1717,3 +1725,57 @@ class CommandDispatcher:
             raise IPCError("SCOPE_DENIED", str(err)) from err
         except Exception as err:
             raise IPCError("TLS_AUDIT_FAILED", RedactionEngine().redact_text(str(err))) from err
+
+    def _cmd_analysis_sast_offline(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        create_candidates = bool(payload.get("create_candidates", False))
+        ev_repo = self._get_evidence_repo() if create_candidates else None
+        try:
+            return analyze_source_sast(
+                files=payload.get("files") or [],
+                program_id=str(program_id) if program_id else None,
+                finding_repo=self.finding_repo if create_candidates else None,
+                evidence_repo=ev_repo,
+                create_candidates=create_candidates,
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
+    def _cmd_analysis_iac_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        create_candidates = bool(payload.get("create_candidates", False))
+        ev_repo = self._get_evidence_repo() if create_candidates else None
+        try:
+            return audit_iac_files(
+                files=payload.get("files") or [],
+                program_id=str(program_id) if program_id else None,
+                finding_repo=self.finding_repo if create_candidates else None,
+                evidence_repo=ev_repo,
+                create_candidates=create_candidates,
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
+    def _cmd_analysis_oauth_logic_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        create_candidates = bool(payload.get("create_candidates", False))
+        ev_repo = self._get_evidence_repo() if create_candidates else None
+        try:
+            return audit_oauth_and_business_logic_har(
+                har_content=str(payload.get("content") or ""),
+                program_id=str(program_id) if program_id else None,
+                finding_repo=self.finding_repo if create_candidates else None,
+                evidence_repo=ev_repo,
+                create_candidates=create_candidates,
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
+    def _cmd_analysis_csp_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return audit_csp_policy(str(payload.get("csp_header") or ""))

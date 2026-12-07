@@ -22,6 +22,7 @@ import re
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urljoin, urlsplit
 
+from nextrace.analysis.csp_dom_auditor import audit_csp_policy
 from nextrace.analysis.js_analyzer import analyze_js_bundles
 from nextrace.analysis.tech_fingerprint import fingerprint_from_har
 from nextrace.domain.enums import AssetType, Confidence, EvidenceType, FindingStatus, ScopeStatus, Severity
@@ -196,6 +197,19 @@ class LiveSecurityAuditor:
                     f"HTTP {resp.status_code} response omitted protective headers: {', '.join(missing_headers)}.",
                     header_dump,
                 ))
+
+            # Deep CSP weakness analysis when CSP IS present
+            if "content-security-policy" in headers_lower:
+                csp_res = audit_csp_policy(headers_lower["content-security-policy"])
+                for csp_issue in csp_res["issues"]:
+                    if csp_issue["severity"] in {"high", "medium"}:
+                        created_findings.append(self._record_candidate(
+                            program_id, root_asset.id,
+                            f"{csp_issue['title']} on {decision.canonical_host}",
+                            "csp_weakness", Severity(csp_issue["severity"]),
+                            csp_issue["detail"],
+                            header_dump,
+                        ))
 
             # Set-Cookie flags
             set_cookie = headers_lower.get("set-cookie", "")

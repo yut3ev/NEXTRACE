@@ -2,6 +2,13 @@
 
 > The coding agent must update this file based on actual repository state and test outcomes. Do not mark tasks DONE without evidence.
 
+## Stage 14 — Multi-Language SAST, Container/K8s IaC, OAuth/Business-Logic & Deep CSP Auditors (2026-12-07)
+- [x] Offline Multi-Language SAST Sink Scanner (`engine/nextrace/analysis/sast_analyzer.py` + `analysis.sast_offline`): detects CWE-89 SQLi, CWE-78 Command Injection, CWE-502 Deserialization, CWE-1336 SSTI, CWE-79 DOM XSS, CWE-22 Path Traversal, CWE-295 TLS bypass, and CWE-327 weak crypto sinks across `.py/.js/.ts/.tsx/.php/.java/.go/.rb`.
+- [x] Container, Dockerfile & Kubernetes IaC Auditor (`engine/nextrace/analysis/iac_auditor.py` + `analysis.iac_audit`): detects `docker.sock` mounts, `privileged: true`, `hostNetwork`/`hostPID`, `allowPrivilegeEscalation`, dangerous Linux capabilities, `curl|bash`, baked ENV/ARG secrets, `:latest` images, and missing non-root `USER`.
+- [x] OAuth 2.0 / OIDC & Business-Logic Flow Auditor (`engine/nextrace/analysis/oauth_logic_auditor.py` + `analysis.oauth_logic_audit`): detects implicit flow, missing `state`/PKCE, HTTP `redirect_uri`, tokens leaked in `Referer`, and high-value financial/redemption endpoints missing `Idempotency-Key` or CSRF headers.
+- [x] Deep CSP Weakness & Bypass Surface Auditor (`engine/nextrace/analysis/csp_dom_auditor.py` + `analysis.csp_audit` + auto-integrated into `LiveSecurityAuditor`): detects `unsafe-inline`, `unsafe-eval`, wildcard/scheme script-src, JSONP/CDN bypass hosts, missing `object-src 'none'`, `base-uri`, and `frame-ancestors`.
+- [x] Surface SAST, IaC/Container, and OAuth/Business-Logic auditors directly in `TrafficPage.tsx`, add `engine/tests/test_stage14_sast_iac_oauth_csp.py`, and verify: Engine Ruff passed; Engine Pytest `168 passed, 2 skipped`; Desktop `npx tsc --noEmit` & `npm run build` passed.
+
 ## Stage 13 — Deep Security Analyzers: JWT, OWASP API/GraphQL, TLS/Takeover & Attack Chain Correlation (2026-12-07)
 - [x] Deep JWT & Session Token Auditor (`engine/nextrace/analysis/jwt_analyzer.py` + `analysis.jwt_audit`): detects `alg:none`/unsigned tokens, `jku`/`x5u`/`jwk`/suspicious `kid`, missing/long `exp`, missing `iss`/`aud`, and sensitive payload leaks offline without storing raw signatures.
 - [x] Deep OpenAPI & GraphQL Auditor (`engine/nextrace/analysis/api_deep_auditor.py` + `analysis.api_deep_audit`): flags OWASP API Top 10 patterns including Mass Assignment (`API3`), Excessive Data Exposure (`API3`), Unprotected/Admin operations (`API5`), SSRF/Redirect parameter sinks (`API7`), and GraphQL privileged mutations/introspection.

@@ -95,6 +95,13 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
     issue_count: number;
     issues: Array<{ severity: string; title: string; detail: string }>;
   } | null>(null);
+
+  // Offline SAST, IaC/Container & OAuth/Business-Logic Auditors
+  const sastRef = useRef<HTMLInputElement>(null);
+  const [sastResult, setSastResult] = useState<{ files_analyzed: number; issue_count: number; critical_high_count: number; issues: Array<{ cwe: string; severity: string; title: string; file: string; line: number }> } | null>(null);
+  const iacRef = useRef<HTMLInputElement>(null);
+  const [iacResult, setIacResult] = useState<{ files_analyzed: number; issue_count: number; critical_high_count: number; issues: Array<{ severity: string; title: string; detail: string }> } | null>(null);
+  const [oauthAudit, setOauthAudit] = useState<{ entries_audited: number; issue_count: number; issues: Array<{ severity: string; title: string; url: string }> } | null>(null);
   const active = useMemo(() => rows.find((x) => x.id === selected) || rows[0], [rows, selected]);
   const spec = documents.find((file) => file.kind === "openapi")?.document;
   const har = documents.find((file) => file.kind === "har")?.document;
@@ -276,6 +283,57 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
     }
   };
 
+  const runOauthLogicAudit = async (createCandidates: boolean) => {
+    const harDoc = documents.find((d) => d.kind === "har");
+    if (!harDoc) return;
+    setError("");
+    try {
+      const res = await ipc.sendCommand<NonNullable<typeof oauthAudit>>("analysis.oauth_logic_audit", {
+        program_id: program?.id,
+        content: harDoc.rawText,
+        create_candidates: createCandidates,
+      });
+      setOauthAudit(res);
+      if (createCandidates) onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "OAuth/Business-logic audit failed.");
+    }
+  };
+
+  const runSastFiles = async (files: FileList | null) => {
+    if (!files?.length) return;
+    setError("");
+    try {
+      const payloadFiles = await Promise.all(Array.from(files).slice(0, 30).map(async (f) => ({ name: f.name, content: await f.text() })));
+      const res = await ipc.sendCommand<NonNullable<typeof sastResult>>("analysis.sast_offline", {
+        program_id: program?.id,
+        files: payloadFiles,
+        create_candidates: Boolean(program?.id),
+      });
+      setSastResult(res);
+      onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Offline SAST scan failed.");
+    }
+  };
+
+  const runIacFiles = async (files: FileList | null) => {
+    if (!files?.length) return;
+    setError("");
+    try {
+      const payloadFiles = await Promise.all(Array.from(files).slice(0, 20).map(async (f) => ({ name: f.name, content: await f.text() })));
+      const res = await ipc.sendCommand<NonNullable<typeof iacResult>>("analysis.iac_audit", {
+        program_id: program?.id,
+        files: payloadFiles,
+        create_candidates: Boolean(program?.id),
+      });
+      setIacResult(res);
+      onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Offline IaC/Container audit failed.");
+    }
+  };
+
   return <div className="page-body">
     <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem", gap: "1rem" }}>
       <div><h2 style={{ fontSize: "1.4rem", fontWeight: 700 }}>Traffic &amp; API Explorer</h2><p style={{ color: "var(--text-secondary)", fontSize: ".85rem" }}>Inspect imported HAR/OpenAPI data{program ? " for " + program.name : ""}. No live requests are sent.</p></div>
@@ -296,6 +354,9 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
               <>
                 <button className="btn btn-secondary" onClick={() => void runHarPassiveAudit(false)}>
                   <ShieldAlert size={15} /> Passive Audit
+                </button>
+                <button className="btn btn-secondary" onClick={() => void runOauthLogicAudit(false)}>
+                  <ShieldAlert size={15} /> OAuth &amp; Logic Audit
                 </button>
                 <button className="btn btn-secondary" onClick={() => void runTechFingerprint()}>
                   <Cpu size={15} /> Tech Fingerprint
@@ -360,6 +421,26 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
         <div style={{ display: "grid", gap: ".4rem" }}>
           {harAudit.issues.slice(0, 20).map((item, idx) => (
             <div key={idx} style={{ fontSize: ".8rem", borderLeft: "3px solid var(--accent)", paddingLeft: ".6rem" }}>
+              <span className={`badge badge-${item.severity}`}>{item.severity}</span> <strong>{item.title}</strong> — <code>{item.url}</code>
+            </div>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {oauthAudit && (
+      <section className="card" style={{ marginTop: "1.25rem" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <strong>OAuth 2.0 / OIDC &amp; Business-Logic Audit ({oauthAudit.issue_count} issues)</strong>
+          {program && oauthAudit.issue_count > 0 && (
+            <button className="btn btn-secondary" style={{ fontSize: ".78rem" }} onClick={() => void runOauthLogicAudit(true)}>
+              Save as Candidate Findings
+            </button>
+          )}
+        </div>
+        <div style={{ display: "grid", gap: ".4rem" }}>
+          {oauthAudit.issues.slice(0, 20).map((item, idx) => (
+            <div key={idx} style={{ fontSize: ".8rem", borderLeft: "3px solid var(--error)", paddingLeft: ".6rem" }}>
               <span className={`badge badge-${item.severity}`}>{item.severity}</span> <strong>{item.title}</strong> — <code>{item.url}</code>
             </div>
           ))}
@@ -459,6 +540,54 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
             <div><strong>{jwtAudit.tokens_found} token(s)</strong> analyzed · <strong>{jwtAudit.issue_count} issue(s)</strong></div>
             {jwtAudit.issues.map((item, idx) => (
               <div key={idx} style={{ borderLeft: "3px solid var(--error)", paddingLeft: ".5rem" }}>
+                <span className={`badge badge-${item.severity}`}>{item.severity}</span> <strong>{item.title}</strong>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div style={{ display: "flex", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <FileCode2 size={17} color="var(--error)" />
+          <h3 style={{ fontSize: ".98rem", fontWeight: 600 }}>Offline SAST Code Sink Scanner</h3>
+        </div>
+        <p style={{ fontSize: ".8rem", color: "var(--text-secondary)", marginBottom: ".6rem" }}>
+          Scans local <code>.py/.js/.ts/.php/.java/.go</code> source files offline for SQLi, Command Injection, Deserialization, SSTI, DOM XSS, Path Traversal &amp; TLS bypass sinks (CWE mapped).
+        </p>
+        <input ref={sastRef} type="file" multiple accept=".py,.js,.ts,.tsx,.jsx,.php,.java,.go,.rb" hidden onChange={(e) => { void runSastFiles(e.target.files); e.currentTarget.value = ""; }} />
+        <button className="btn btn-secondary" onClick={() => sastRef.current?.click()}>
+          <FileUp size={14} /> Scan Local Source Files (SAST)
+        </button>
+        {sastResult && (
+          <div style={{ marginTop: ".65rem", fontSize: ".78rem", display: "grid", gap: ".35rem" }}>
+            <div><strong>{sastResult.issue_count} sinks</strong> ({sastResult.critical_high_count} critical/high) in {sastResult.files_analyzed} file(s)</div>
+            {sastResult.issues.slice(0, 8).map((item, idx) => (
+              <div key={idx} style={{ borderLeft: "3px solid var(--error)", paddingLeft: ".5rem" }}>
+                <span className={`badge badge-${item.severity}`}>{item.severity}</span> <span className="badge badge-unrated">{item.cwe}</span> <strong>{item.title}</strong>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div style={{ display: "flex", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <Database size={17} color="var(--warning)" />
+          <h3 style={{ fontSize: ".98rem", fontWeight: 600 }}>Container &amp; Kubernetes IaC Auditor</h3>
+        </div>
+        <p style={{ fontSize: ".8rem", color: "var(--text-secondary)", marginBottom: ".6rem" }}>
+          Audits local <code>Dockerfile</code>, <code>docker-compose.yml</code>, and Kubernetes manifests offline for container escapes (<code>docker.sock</code>, <code>privileged</code>), root users, and baked secrets.
+        </p>
+        <input ref={iacRef} type="file" multiple hidden onChange={(e) => { void runIacFiles(e.target.files); e.currentTarget.value = ""; }} />
+        <button className="btn btn-secondary" onClick={() => iacRef.current?.click()}>
+          <FileUp size={14} /> Audit Dockerfile / K8s / Compose
+        </button>
+        {iacResult && (
+          <div style={{ marginTop: ".65rem", fontSize: ".78rem", display: "grid", gap: ".35rem" }}>
+            <div><strong>{iacResult.issue_count} issues</strong> ({iacResult.critical_high_count} critical/high) in {iacResult.files_analyzed} file(s)</div>
+            {iacResult.issues.slice(0, 8).map((item, idx) => (
+              <div key={idx} style={{ borderLeft: "3px solid var(--warning)", paddingLeft: ".5rem" }}>
                 <span className={`badge badge-${item.severity}`}>{item.severity}</span> <strong>{item.title}</strong>
               </div>
             ))}
