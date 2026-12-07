@@ -2,6 +2,13 @@
 
 > The coding agent must update this file based on actual repository state and test outcomes. Do not mark tasks DONE without evidence.
 
+## Stage 12 — Built-in Live Scoped Security Auditor, Batch BOLA Matrix & Live OSV/CISA KEV Sync (2026-12-07)
+- [x] Implement cross-platform Built-in Scoped Security Auditor (`engine/nextrace/http/live_auditor.py`) using DNS-pinned `HardenedHttpClient`: live CORS reflection check, missing security headers, insecure `Set-Cookie` flags, `OPTIONS` TRACE/TRACK check, live technology fingerprinting, safe metadata/OpenAPI discovery (`/robots.txt`, `/openapi.json`, `/swagger.json`, `/v3/api-docs`), and same-origin JS bundle extraction & secret/route analysis — persisting SHA-256 redacted Evidence + Candidate Findings.
+- [x] Add Batch Auth-Matrix / BOLA Runner (`ScopedReplayLab.compare_batch` + `lab.auth_matrix_batch`) testing up to 25 in-scope endpoints across multiple identities and auto-creating evidence-backed BOLA candidate findings.
+- [x] Add Live OSV.dev & CISA KEV vulnerability feed correlation (`query_live_osv_and_kev` + `intel.sync_osv_kev`).
+- [x] Integrate Built-in Live Auditor & optional Live OSV/KEV directly into `SmartAssessmentPipeline` Stage 3/4, Dashboard (`OverviewPage.tsx`), Replay Lab (`TestPlannerPage.tsx`), and CVE Matcher (`CoverageReconPage.tsx`).
+- [x] Add `engine/tests/test_stage12_deep_assessment.py` and verify: Engine Ruff passed; Engine Pytest `162 passed, 2 skipped`; Desktop `npx tsc --noEmit` & `npm run build` passed.
+
 ## Stage 11 — Smart 5-Stage Assessment Pipeline & Command Center Dashboard Integration (2026-12-07)
 - [x] Implement `SmartAssessmentPipeline` (`engine/nextrace/jobs/smart_pipeline.py`) orchestrating Scope Lock → Passive OSINT & Subfinder → Approval-Gated Active Probing (`dnsx`/`httpx`/`katana`) → Context-Aware High-Value Endpoint & CVE/KEV Analysis → Deterministic Priority Scoring & Surface Graph Correlation.
 - [x] Wire `pipeline.run` and `pipeline.summary` into `CommandDispatcher` (`engine/nextrace/ipc/dispatcher.py`) with strict `ScopeGuard`, explicit `active_approved` gate, and `JobEvent` timeline persistence.

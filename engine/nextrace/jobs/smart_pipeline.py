@@ -14,10 +14,11 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from nextrace.adapters.registry import ToolRegistry
-from nextrace.analysis.cve_matcher import match_local_cves
+from nextrace.analysis.cve_matcher import match_local_cves, query_live_osv_and_kev
 from nextrace.analysis.surface_graph import build_attack_surface_graph
 from nextrace.domain.enums import AssetType, JobStatus, JobType, ScopeStatus
 from nextrace.domain.models import Asset, Job, JobEvent, Program
+from nextrace.http.live_auditor import LiveSecurityAuditor
 from nextrace.jobs.orchestrator import JobOrchestrator
 from nextrace.osint.providers import OSINTAggregator
 from nextrace.planning.test_planner import TestPlanner, planned_test_to_dict
@@ -127,6 +128,7 @@ class SmartAssessmentPipeline:
         secret_store: Optional[SecretStore] = None,
         event_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
         osint_http_get: Optional[Callable[[str, Dict[str, str], float], tuple[int, str]]] = None,
+        live_client_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.scope_repo = scope_repo
         self.asset_repo = asset_repo
@@ -136,6 +138,7 @@ class SmartAssessmentPipeline:
         self.secret_store = secret_store
         self.event_sink = event_sink
         self.osint_http_get = osint_http_get
+        self.live_client_factory = live_client_factory
         self.redactor = RedactionEngine()
 
     def _emit(self, job_id: str, level: str, event_type: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
@@ -168,6 +171,8 @@ class SmartAssessmentPipeline:
         include_active: bool = False,
         active_approved: bool = False,
         run_subfinder: bool = True,
+        allow_private_networks: bool = False,
+        use_live_osv: bool = False,
     ) -> Dict[str, Any]:
         clean_target = target.strip().lower()
         rules = self.scope_repo.list_by_program(program.id)
@@ -249,9 +254,10 @@ class SmartAssessmentPipeline:
             "detail": f"OSINT providers: {len(chosen_providers)} ({osint_persisted} persisted, {osint_rejected} out-of-scope rejected, {osint_errors} provider errors); Subfinder: {'ran' if subfinder_ran else 'not installed'}.",
         })
 
-        # Stage 3: Approval-Gated Active Probing
+        # Stage 3: Approval-Gated Active Probing (Built-in Python Auditor + External Adapters)
         egress_decision = NetworkEgressPolicy().evaluate("active_http")
         active_tools_ran: List[str] = []
+        live_audit_findings = 0
         if not include_active:
             stages.append({
                 "stage": 3,
@@ -268,35 +274,59 @@ class SmartAssessmentPipeline:
                 "detail": "Explicit human approval (active_approved=true) is required before active probing.",
             })
             self._emit(job.id, "warning", "STAGE_3_APPROVAL_REQUIRED", "Active probing blocked: explicit user approval not granted.")
-        elif not egress_decision.allowed:
-            stages.append({
-                "stage": 3,
-                "name": "Approval-Gated Active Probing",
-                "status": "blocked",
-                "detail": f"Fail-closed: {egress_decision.reason}",
-            })
-            self._emit(job.id, "warning", "STAGE_3_EGRESS_BLOCKED", egress_decision.reason)
         else:
-            orch = JobOrchestrator(
-                self.job_repo, self.scope_repo, self.asset_repo,
-                finding_repo=self.finding_repo, evidence_repo=self.evidence_repo, event_sink=self.event_sink,
-            )
-            discovered_hosts = sorted({
-                a.canonical_value for a in self.asset_repo.list_by_program(program.id, ScopeStatus.IN_SCOPE)
-                if a.asset_type in {AssetType.DOMAIN, AssetType.SUBDOMAIN, AssetType.IP}
-            }) or [canonical_host]
-            for tool_id, jtype in (("dnsx", JobType.DNS_RESOLUTION), ("httpx", JobType.WEB_PROBING), ("katana", JobType.CRAWL)):
-                adapter = registry.adapters.get(tool_id)
-                if adapter is not None and adapter.detect():
-                    child_job = Job(program_id=program.id, job_type=jtype, config_json={"timeout": 180, "rate_limit": 2})
-                    self.job_repo.create(child_job)
-                    orch.run_adapter_job_sync(child_job, adapter, discovered_hosts[:25])
-                    active_tools_ran.append(tool_id)
+            # 3A: Built-in cross-platform Scoped Security Auditor via HardenedHttpClient
+            if self.evidence_repo is not None:
+                try:
+                    auditor = LiveSecurityAuditor(
+                        scope_guard=guard,
+                        asset_repo=self.asset_repo,
+                        finding_repo=self.finding_repo,
+                        evidence_repo=self.evidence_repo,
+                        allow_private_networks=allow_private_networks,
+                        client_factory=self.live_client_factory,
+                    )
+                    target_probe_url = clean_target if "://" in clean_target else f"https://{canonical_host}"
+                    live_res = auditor.audit_url(program.id, target_probe_url)
+                    active_tools_ran.append("built_in_live_auditor")
+                    live_audit_findings = int(live_res.get("finding_count", 0))
+                    self._emit(
+                        job.id,
+                        "info",
+                        "STAGE_3_BUILT_IN_AUDIT",
+                        f"Built-in Scoped Auditor inspected {live_res['target_url']} (HTTP {live_res['status_code']}): "
+                        f"{live_audit_findings} candidate findings, {len(live_res['technologies'])} tech detected.",
+                    )
+                except Exception as exc:
+                    self._emit(job.id, "warning", "STAGE_3_BUILT_IN_AUDIT_WARNING", f"Built-in live auditor error: {exc}")
+
+            # 3B: External adapters if egress policy is verified and binaries are installed
+            if egress_decision.allowed:
+                orch = JobOrchestrator(
+                    self.job_repo, self.scope_repo, self.asset_repo,
+                    finding_repo=self.finding_repo, evidence_repo=self.evidence_repo, event_sink=self.event_sink,
+                )
+                discovered_hosts = sorted({
+                    a.canonical_value for a in self.asset_repo.list_by_program(program.id, ScopeStatus.IN_SCOPE)
+                    if a.asset_type in {AssetType.DOMAIN, AssetType.SUBDOMAIN, AssetType.IP}
+                }) or [canonical_host]
+                for tool_id, jtype in (("dnsx", JobType.DNS_RESOLUTION), ("httpx", JobType.WEB_PROBING), ("katana", JobType.CRAWL)):
+                    adapter = registry.adapters.get(tool_id)
+                    if adapter is not None and adapter.detect():
+                        child_job = Job(program_id=program.id, job_type=jtype, config_json={"timeout": 180, "rate_limit": 2})
+                        self.job_repo.create(child_job)
+                        orch.run_adapter_job_sync(child_job, adapter, discovered_hosts[:25])
+                        active_tools_ran.append(tool_id)
+
             stages.append({
                 "stage": 3,
                 "name": "Approval-Gated Active Probing",
-                "status": "completed" if active_tools_ran else "skipped",
-                "detail": f"Executed active adapters: {', '.join(active_tools_ran)}" if active_tools_ran else "Egress verified, but no active adapters (dnsx/httpx/katana) are installed on PATH.",
+                "status": "completed" if active_tools_ran else "blocked",
+                "detail": (
+                    f"Executed: {', '.join(active_tools_ran)} ({live_audit_findings} live candidate findings)."
+                    if active_tools_ran
+                    else f"Fail-closed: {egress_decision.reason}"
+                ),
             })
             self._emit(job.id, "info", "STAGE_3_ACTIVE_DONE", stages[-1]["detail"])
 
@@ -305,6 +335,11 @@ class SmartAssessmentPipeline:
         findings = self.finding_repo.list_by_program(program.id)
         evidence_items = self.evidence_repo.list_by_program(program.id) if self.evidence_repo is not None else []
         intelligence = score_and_prioritize_program(program, assets, findings, evidence_items)
+        if use_live_osv:
+            live_cves = query_live_osv_and_kev(assets=assets)
+            intelligence["cve_hypotheses"] = live_cves["hypotheses"][:15]
+            intelligence["counts"]["cve_hypotheses"] = live_cves["match_count"]
+            intelligence["counts"]["cisa_kev_alerts"] = live_cves["kev_count"]
 
         stages.append({
             "stage": 4,

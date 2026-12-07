@@ -39,6 +39,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   const [targetDomain, setTargetDomain] = useState("");
   const [includeActive, setIncludeActive] = useState(false);
   const [activeApproved, setActiveApproved] = useState(false);
+  const [allowPrivate, setAllowPrivate] = useState(false);
+  const [useLiveOsv, setUseLiveOsv] = useState(false);
   const [pipelineBusy, setPipelineBusy] = useState(false);
   const [pipelineError, setPipelineError] = useState("");
   const [pipelineResult, setPipelineResult] = useState<SmartPipelineRunResult | null>(null);
@@ -85,6 +87,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         target: targetDomain.trim(),
         include_active: includeActive,
         active_approved: includeActive && activeApproved,
+        allow_private_networks: allowPrivate,
+        use_live_osv: useLiveOsv,
         run_subfinder: true,
       });
       setPipelineResult(res);
@@ -133,7 +137,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           <span className="badge badge-in-scope">Scope-Locked · Evidence-Led</span>
         </div>
         <p style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginBottom: "0.85rem" }}>
-          Chains Scope Lock → Multi-Source Passive OSINT &amp; Subfinder → Approval-Gated Active Probing (<code>dnsx</code>/<code>httpx</code>/<code>katana</code>) → Context-Aware Endpoint &amp; CVE/KEV Analysis → Priority Ranking.
+          Chains Scope Lock → Multi-Source Passive OSINT &amp; Subfinder → Built-in Live Security Auditor (CORS, Headers, Cookies, Tech, OpenAPI, JS) + External Adapters → OSV.dev/CISA KEV &amp; Priority Ranking.
         </p>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: "0.6rem", alignItems: "center" }}>
@@ -159,16 +163,36 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             Include Active Probing
           </label>
           {includeActive && (
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.8rem", color: "var(--warning)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={activeApproved}
-                onChange={(e) => setActiveApproved(e.target.checked)}
-                disabled={pipelineBusy}
-              />
-              Approve active execution (requires verified Egress)
-            </label>
+            <>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.8rem", color: "var(--warning)", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={activeApproved}
+                  onChange={(e) => setActiveApproved(e.target.checked)}
+                  disabled={pipelineBusy}
+                />
+                Approve active audit (Built-in Python Auditor + allowed tools)
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.8rem", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={allowPrivate}
+                  onChange={(e) => setAllowPrivate(e.target.checked)}
+                  disabled={pipelineBusy}
+                />
+                Local Lab IPs
+              </label>
+            </>
           )}
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.8rem", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={useLiveOsv}
+              onChange={(e) => setUseLiveOsv(e.target.checked)}
+              disabled={!program || pipelineBusy}
+            />
+            Live OSV.dev &amp; CISA KEV
+          </label>
           <button
             className="btn btn-primary"
             onClick={() => void handleLaunchPipeline()}

@@ -35,6 +35,13 @@ export const TestPlannerPage: React.FC<TestPlannerPageProps> = ({ program }) => 
   const [replayBusy, setReplayBusy] = useState(false);
   const [replayError, setReplayError] = useState("");
   const [replayResult, setReplayResult] = useState<AuthCompareResult | null>(null);
+  const [batchUrls, setBatchUrls] = useState("");
+  const [batchResult, setBatchResult] = useState<{
+    tested_count: number;
+    flagged_count: number;
+    created_findings: Array<{ finding_id: string; title: string; evidence_id: string }>;
+    skipped_out_of_scope: string[];
+  } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -86,6 +93,38 @@ export const TestPlannerPage: React.FC<TestPlannerPageProps> = ({ program }) => 
       setReplayResult(res);
     } catch (err) {
       setReplayError(err instanceof Error ? err.message : "Scoped replay failed.");
+    } finally {
+      setReplayBusy(false);
+    }
+  };
+
+  const runBatchAuthMatrix = async () => {
+    if (!program?.id || replayBusy) return;
+    setReplayBusy(true);
+    setReplayError("");
+    setBatchResult(null);
+    try {
+      const headersA = JSON.parse(userAHeaders || "{}");
+      const headersB = JSON.parse(userBHeaders || "{}");
+      const customUrls = batchUrls
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((url) => ({ method: replayMethod, url }));
+      const res = await ipc.sendCommand<NonNullable<typeof batchResult>>("lab.auth_matrix_batch", {
+        program_id: program.id,
+        ...(customUrls.length ? { endpoints: customUrls } : {}),
+        identities: [
+          { label: "Identity A (Owner)", headers: headersA },
+          { label: "Identity B (Other)", headers: headersB },
+          { label: "Anonymous", headers: {} },
+        ],
+        create_candidates: saveEvidence,
+        allow_private_networks: allowPrivate,
+      });
+      setBatchResult(res);
+    } catch (err) {
+      setReplayError(err instanceof Error ? err.message : "Batch Auth-Matrix scan failed.");
     } finally {
       setReplayBusy(false);
     }
@@ -197,9 +236,33 @@ export const TestPlannerPage: React.FC<TestPlannerPageProps> = ({ program }) => 
             Allow private/local lab IPs (e.g. 127.0.0.1)
           </label>
         </div>
-        <button className="btn btn-primary" onClick={() => void runAuthCompare()} disabled={!program || !replayUrl.trim() || replayBusy}>
-          <Play size={14} /> {replayBusy ? "Replaying within scope…" : "Run Scoped Auth Comparison"}
-        </button>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: ".6rem" }}>
+          <button className="btn btn-primary" onClick={() => void runAuthCompare()} disabled={!program || !replayUrl.trim() || replayBusy}>
+            <Play size={14} /> {replayBusy ? "Replaying within scope…" : "Run Single Auth Comparison"}
+          </button>
+          <button className="btn btn-secondary" onClick={() => void runBatchAuthMatrix()} disabled={!program || replayBusy}>
+            <Play size={14} /> {replayBusy ? "Running matrix…" : "Run Batch BOLA Matrix (Up to 25 Endpoints)"}
+          </button>
+        </div>
+
+        <div style={{ marginTop: ".75rem" }}>
+          <label className="form-label">Batch Endpoints (optional — one URL per line, or leave empty to auto-test recorded in-scope URLs)</label>
+          <textarea
+            className="form-input"
+            rows={2}
+            placeholder={"https://api.example.com/v1/orders/1\nhttps://api.example.com/v1/users/2"}
+            value={batchUrls}
+            onChange={(e) => setBatchUrls(e.target.value)}
+            disabled={!program || replayBusy}
+          />
+        </div>
+
+        {batchResult && (
+          <div className="notice notice-info" style={{ marginTop: ".75rem" }}>
+            Batch Auth-Matrix: tested <strong>{batchResult.tested_count}</strong> endpoint(s), flagged <strong>{batchResult.flagged_count}</strong> potential BOLA/access-control issue(s), created <strong>{batchResult.created_findings.length}</strong> evidence-backed candidate finding(s).
+            {batchResult.skipped_out_of_scope.length > 0 && <> ({batchResult.skipped_out_of_scope.length} out-of-scope skipped)</>}
+          </div>
+        )}
 
         {replayError && <div className="notice notice-error" role="alert" style={{ marginTop: ".75rem" }}>{replayError}</div>}
 

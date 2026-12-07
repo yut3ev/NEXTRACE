@@ -9,13 +9,15 @@ from __future__ import annotations
 
 from difflib import SequenceMatcher
 import json
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from nextrace.domain.enums import EvidenceType
+from nextrace.domain.enums import Confidence, EvidenceType, FindingStatus, Severity
+from nextrace.domain.models import Finding
 from nextrace.http.client import HardenedHttpClient, ScopeDenialError
 from nextrace.scope.guard import ScopeGuard
 from nextrace.security.redaction import RedactionEngine
-from nextrace.storage.repositories import EvidenceRepository
+from nextrace.storage.repositories import EvidenceRepository, FindingRepository
 
 ALLOWED_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
 
@@ -50,11 +52,13 @@ class ScopedReplayLab:
         self,
         scope_guard: ScopeGuard,
         evidence_repo: Optional[EvidenceRepository] = None,
+        finding_repo: Optional[FindingRepository] = None,
         allow_private_networks: bool = False,
         client_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.scope_guard = scope_guard
         self.evidence_repo = evidence_repo
+        self.finding_repo = finding_repo
         self.allow_private_networks = allow_private_networks
         self.client_factory = client_factory
         self.redactor = RedactionEngine()
@@ -171,4 +175,96 @@ class ScopedReplayLab:
             "comparisons": comparisons,
             "evidence_id": evidence_id,
             "notice": "Comparison signals are review candidates only; verify authorization impact manually.",
+        }
+
+    def compare_batch(
+        self,
+        program_id: str,
+        endpoints: Sequence[Dict[str, str]],
+        identities: Sequence[Dict[str, Any]],
+        *,
+        create_candidates: bool = True,
+        delay_seconds: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Runs a rate-limited BOLA/Auth-Matrix comparison across up to 25 in-scope endpoints."""
+        if not isinstance(endpoints, (list, tuple)) or not 1 <= len(endpoints) <= 25:
+            raise ValueError("endpoints must contain between 1 and 25 entries")
+
+        evaluated: List[Dict[str, Any]] = []
+        skipped_out_of_scope: List[str] = []
+        flagged_count = 0
+        created_findings: List[Dict[str, Any]] = []
+
+        for idx, ep in enumerate(endpoints):
+            if not isinstance(ep, dict):
+                continue
+            url = str(ep.get("url") or "").strip()
+            method = str(ep.get("method") or "GET").strip().upper()
+            if not url:
+                continue
+            dec = self.scope_guard.evaluate(url)
+            if not dec.is_in_scope:
+                skipped_out_of_scope.append(self.redactor.redact_url(url))
+                continue
+            if idx > 0 and delay_seconds > 0:
+                time.sleep(min(delay_seconds, 2.0))
+            try:
+                res = self.compare_identities(
+                    program_id=program_id,
+                    url=url,
+                    method=method,
+                    identities=identities,
+                    body=ep.get("body"),
+                    save_evidence=create_candidates and self.evidence_repo is not None,
+                )
+            except Exception as exc:
+                evaluated.append({
+                    "method": method,
+                    "url": self.redactor.redact_url(url),
+                    "status": "error",
+                    "error": self.redactor.redact_text(str(exc)),
+                    "flagged": False,
+                })
+                continue
+
+            flagged_comps = [c for c in res["comparisons"] if c["review_signal"] == "potential_access_control_review"]
+            is_flagged = len(flagged_comps) > 0
+            if is_flagged:
+                flagged_count += 1
+                if create_candidates and self.finding_repo is not None and res.get("evidence_id"):
+                    compared_labels = ", ".join(c["compared"] for c in flagged_comps)
+                    finding = self.finding_repo.create(
+                        Finding(
+                            program_id=program_id,
+                            title=f"Potential Broken Access Control (BOLA/IDOR) on {method} {dec.canonical_host}{dec.canonical_path}"[:280],
+                            category="BOLA",
+                            severity=Severity.HIGH,
+                            confidence=Confidence.MEDIUM,
+                            status=FindingStatus.NEEDS_REVIEW,
+                            impact=(
+                                f"Endpoint returned matching HTTP 2xx response ({flagged_comps[0]['baseline_status']}) "
+                                f"with {round(flagged_comps[0]['body_similarity'] * 100)}% body similarity for {compared_labels}. "
+                                "Verify whether returned data belongs to another principal."
+                            ),
+                            evidence_ids=[res["evidence_id"]],
+                        )
+                    )
+                    created_findings.append({"finding_id": finding.id, "title": finding.title, "evidence_id": res["evidence_id"]})
+
+            evaluated.append({
+                "method": method,
+                "url": res["url_redacted"],
+                "status": "ok",
+                "flagged": is_flagged,
+                "comparisons": res["comparisons"],
+                "evidence_id": res.get("evidence_id"),
+            })
+
+        return {
+            "tested_count": len(evaluated),
+            "skipped_out_of_scope": skipped_out_of_scope,
+            "flagged_count": flagged_count,
+            "created_findings": created_findings,
+            "results": evaluated,
+            "notice": "Batch Auth-Matrix results are candidate signals requiring manual verification of object ownership.",
         }

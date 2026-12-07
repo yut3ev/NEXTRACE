@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import httpx
 
 from nextrace.domain.enums import AssetType
 from nextrace.domain.models import Asset
@@ -147,4 +149,133 @@ def match_local_cves(
         "hypotheses": hypotheses,
         "network_used": False,
         "notice": "Local version correlation only. Confirm exact deployed version and exploitability manually before reporting.",
+    }
+
+
+def _default_post_json(url: str, body: Dict[str, Any], timeout: float = 12.0) -> tuple[int, str]:
+    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+        resp = client.post(url, json=body, headers={"User-Agent": "NEXTRACE-VulnIntel/0.1.1"})
+        return resp.status_code, resp.content[:2 * 1024 * 1024].decode("utf-8", errors="replace")
+
+
+def _default_get_text(url: str, timeout: float = 12.0) -> tuple[int, str]:
+    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+        resp = client.get(url, headers={"User-Agent": "NEXTRACE-VulnIntel/0.1.1"})
+        return resp.status_code, resp.content[:6 * 1024 * 1024].decode("utf-8", errors="replace")
+
+
+def _ecosystem_for_source(source: str, pkg_name: str) -> str:
+    if "package.json" in source or pkg_name in {"next", "next.js", "express", "lodash", "axios", "jquery", "react", "vue"}:
+        return "npm"
+    if "requirements.txt" in source or pkg_name in {"django", "flask", "fastapi", "werkzeug", "requests", "pydantic"}:
+        return "PyPI"
+    if pkg_name in {"spring-boot", "spring-beans", "log4j-core"}:
+        return "Maven"
+    return ""
+
+
+def query_live_osv_and_kev(
+    assets: Sequence[Asset] = (),
+    manifest_type: Optional[str] = None,
+    manifest_content: Optional[str] = None,
+    *,
+    http_post: Optional[Callable[[str, Dict[str, Any], float], tuple[int, str]]] = None,
+    http_get: Optional[Callable[[str, float], tuple[int, str]]] = None,
+) -> Dict[str, Any]:
+    """Queries official OSV.dev batch API + CISA KEV feed for real vulnerability matches.
+
+    No API key required. Only queries official vulnerability metadata feeds
+    (never contacts target systems).
+    """
+    post_fn = http_post or _default_post_json
+    get_fn = http_get or _default_get_text
+
+    local_result = match_local_cves(assets=assets, manifest_type=manifest_type, manifest_content=manifest_content)
+    components: List[Dict[str, str]] = []
+    for asset in assets:
+        if asset.asset_type == AssetType.TECHNOLOGY and "@" in asset.display_value:
+            name, ver = asset.display_value.split("@", 1)
+            components.append({"name": name.strip().lower(), "version": ver.strip(), "source": "fingerprinted_asset"})
+    if manifest_type and manifest_content:
+        components.extend(extract_components_from_manifest(manifest_type, manifest_content))
+
+    # Fetch CISA KEV CVE ID set (best-effort)
+    kev_ids: set[str] = set()
+    kev_synced = False
+    try:
+        k_status, k_body = get_fn("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json", 12.0)
+        if k_status == 200:
+            k_doc = json.loads(k_body)
+            for item in (k_doc.get("vulnerabilities", []) if isinstance(k_doc, dict) else []):
+                if isinstance(item, dict) and item.get("cveID"):
+                    kev_ids.add(str(item["cveID"]).upper())
+            kev_synced = True
+    except Exception:
+        pass
+
+    # Query OSV.dev batch endpoint
+    queries = []
+    queried_components = []
+    for comp in components[:50]:
+        ver_tuple = _parse_version_tuple(comp["version"])
+        if not ver_tuple:
+            continue
+        clean_ver = ".".join(str(x) for x in ver_tuple)
+        pkg = "next" if comp["name"] == "next.js" else comp["name"]
+        eco = _ecosystem_for_source(comp["source"], comp["name"])
+        q: Dict[str, Any] = {"package": {"name": pkg}, "version": clean_ver}
+        if eco:
+            q["package"]["ecosystem"] = eco
+        queries.append(q)
+        queried_components.append((comp, clean_ver))
+
+    merged: List[Dict[str, Any]] = list(local_result["hypotheses"])
+    seen: set[tuple[str, str]] = {(h["cve"], h["package"]) for h in merged}
+    osv_synced = False
+
+    if queries:
+        try:
+            o_status, o_body = post_fn("https://api.osv.dev/v1/querybatch", {"queries": queries}, 12.0)
+            if o_status == 200:
+                osv_synced = True
+                o_doc = json.loads(o_body)
+                for (comp, clean_ver), res_item in zip(queried_components, o_doc.get("results", []) or []):
+                    for vuln in (res_item.get("vulns", []) if isinstance(res_item, dict) else [])[:15]:
+                        vid = str(vuln.get("id") or "")
+                        aliases = [str(a).upper() for a in (vuln.get("aliases") or []) if isinstance(a, str)]
+                        cve_id = next((a for a in aliases if a.startswith("CVE-")), vid)
+                        if not cve_id or (cve_id, comp["name"]) in seen:
+                            continue
+                        seen.add((cve_id, comp["name"]))
+                        is_kev = (cve_id.upper() in kev_ids) or any(a in kev_ids for a in aliases)
+                        merged.append({
+                            "cve": cve_id,
+                            "package": comp["name"],
+                            "detected_version": clean_ver,
+                            "fixed_version": "check advisory",
+                            "severity": "critical" if is_kev else "high",
+                            "cisa_kev": is_kev,
+                            "source": f"osv.dev ({comp['source']})",
+                            "summary": str(vuln.get("summary") or f"OSV advisory {vid}")[:240],
+                            "status": "hypothesis_requires_verification",
+                        })
+        except Exception:
+            pass
+
+    # Upgrade local matches if present in live CISA KEV
+    for h in merged:
+        if h["cve"].upper() in kev_ids:
+            h["cisa_kev"] = True
+
+    merged.sort(key=lambda h: (not h["cisa_kev"], -_SEVERITY_RANK.get(h["severity"], 0), h["cve"]))
+    return {
+        "components_evaluated": len(components),
+        "catalog_size": local_result["catalog_size"] + len(kev_ids),
+        "match_count": len(merged),
+        "kev_count": sum(1 for h in merged if h["cisa_kev"]),
+        "osv_synced": osv_synced,
+        "kev_synced": kev_synced,
+        "hypotheses": merged[:100],
+        "network_used": True,
+        "notice": "Combined local catalog + OSV.dev + CISA KEV correlation. Verify exact deployed version and exploitability manually.",
     }

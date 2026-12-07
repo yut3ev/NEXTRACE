@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from nextrace.ai.consent_pipeline import ConsentPipeline
 from nextrace.ai.gemini_provider import GeminiProvider
-from nextrace.analysis.cve_matcher import match_local_cves
+from nextrace.analysis.cve_matcher import match_local_cves, query_live_osv_and_kev
 from nextrace.analysis.har_auditor import audit_har_passive
 from nextrace.analysis.js_analyzer import analyze_js_bundles
 from nextrace.analysis.surface_graph import build_attack_surface_graph
@@ -31,6 +31,7 @@ from nextrace.findings.dedup import DuplicateDetector
 from nextrace.findings.taxonomy import finding_taxonomy
 from nextrace.http.client import ScopeDenialError
 from nextrace.http.har_importer import HarImportError, HarImporter, MAX_HAR_INLINE_BYTES
+from nextrace.http.live_auditor import LiveSecurityAuditor
 from nextrace.http.multi_importer import MultiFormatImporter, MultiImportError
 from nextrace.http.openapi_importer import MAX_OPENAPI_INLINE_BYTES, OpenAPIImportError, OpenAPIImporter
 from nextrace.http.replay_lab import ScopedReplayLab
@@ -128,8 +129,11 @@ class CommandDispatcher:
             "analysis.har_audit": self._cmd_analysis_har_audit,
             "analysis.tech_fingerprint": self._cmd_analysis_tech_fingerprint,
             "lab.auth_compare": self._cmd_lab_auth_compare,
+            "lab.auth_matrix_batch": self._cmd_lab_auth_matrix_batch,
+            "audit.live_posture": self._cmd_audit_live_posture,
             "graph.surface": self._cmd_graph_surface,
             "intel.match_cves": self._cmd_intel_match_cves,
+            "intel.sync_osv_kev": self._cmd_intel_sync_osv_kev,
             "egress.status": self._cmd_egress_status,
             "pipeline.run": self._cmd_pipeline_run,
             "pipeline.summary": self._cmd_pipeline_summary,
@@ -1499,6 +1503,8 @@ class CommandDispatcher:
                 include_active=bool(payload.get("include_active", False)),
                 active_approved=bool(payload.get("active_approved", False)),
                 run_subfinder=bool(payload.get("run_subfinder", True)),
+                allow_private_networks=bool(payload.get("allow_private_networks", False)),
+                use_live_osv=bool(payload.get("use_live_osv", False)),
             )
         except PermissionError as err:
             raise IPCError("SCOPE_DENIED", str(err)) from err
@@ -1523,3 +1529,96 @@ class CommandDispatcher:
         findings = self.finding_repo.list_by_program(program_id)
         evidence_items = self._get_evidence_repo().list_by_program(program_id) if (self.database is not None or self.evidence_repo is not None) else []
         return score_and_prioritize_program(program, assets, findings, evidence_items)
+
+    def _cmd_audit_live_posture(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        target_url = payload.get("url")
+        if payload.get("active_approved") is not True:
+            raise IPCError("APPROVAL_REQUIRED", "Explicit active_approved=true is required for live security posture audits")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if not isinstance(target_url, str) or not target_url.strip():
+            raise IPCError("INVALID_ARGUMENTS", "url is required")
+        guard = ScopeGuard(self.scope_repo.list_by_program(program_id))
+        auditor = LiveSecurityAuditor(
+            scope_guard=guard,
+            asset_repo=self.asset_repo,
+            finding_repo=self.finding_repo,
+            evidence_repo=self._get_evidence_repo(),
+            allow_private_networks=bool(payload.get("allow_private_networks", False)),
+        )
+        try:
+            result = auditor.audit_url(
+                program_id,
+                target_url.strip(),
+                probe_metadata_paths=bool(payload.get("probe_metadata_paths", True)),
+                analyze_scripts=bool(payload.get("analyze_scripts", True)),
+            )
+        except ScopeDenialError as err:
+            raise IPCError("SCOPE_DENIED", str(err)) from err
+        except Exception as err:
+            raise IPCError("AUDIT_FAILED", RedactionEngine().redact_text(str(err))) from err
+        self._safe_audit(
+            AuditEventType.JOB_COMPLETED,
+            "program",
+            program_id,
+            f"Live scoped posture audit on {result['canonical_host']}: {result['finding_count']} candidate findings",
+        )
+        return result
+
+    def _cmd_lab_auth_matrix_batch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        guard = ScopeGuard(self.scope_repo.list_by_program(program_id))
+        endpoints = payload.get("endpoints")
+        if not endpoints:
+            # Auto-collect up to 15 in-scope HTTP(S) URLs from program assets
+            assets = self.asset_repo.list_by_program(program_id)
+            endpoints = [
+                {"method": "GET", "url": a.canonical_value}
+                for a in assets
+                if a.scope_status.value == "in_scope" and a.canonical_value.startswith(("http://", "https://"))
+            ][:15]
+        if not endpoints:
+            raise IPCError("INVALID_ARGUMENTS", "No in-scope HTTP(S) endpoints supplied or recorded for this program")
+        lab = ScopedReplayLab(
+            guard,
+            evidence_repo=self._get_evidence_repo(),
+            finding_repo=self.finding_repo,
+            allow_private_networks=bool(payload.get("allow_private_networks", False)),
+        )
+        try:
+            return lab.compare_batch(
+                program_id=program_id,
+                endpoints=endpoints,
+                identities=payload.get("identities") or [],
+                create_candidates=bool(payload.get("create_candidates", True)),
+                delay_seconds=0.15,
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+        except Exception as err:
+            raise IPCError("REPLAY_FAILED", RedactionEngine().redact_text(str(err))) from err
+
+    def _cmd_intel_sync_osv_kev(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        assets = []
+        if program_id:
+            if self.program_repo.get(str(program_id)) is None:
+                raise IPCError("NOT_FOUND", "Program does not exist")
+            assets = self.asset_repo.list_by_program(str(program_id))
+        manifest_type = payload.get("manifest_type")
+        manifest_content = payload.get("manifest_content")
+        try:
+            return query_live_osv_and_kev(
+                assets=assets,
+                manifest_type=str(manifest_type) if manifest_type else None,
+                manifest_content=str(manifest_content) if manifest_content else None,
+            )
+        except Exception as err:
+            raise IPCError("INTEL_ERROR", RedactionEngine().redact_text(str(err))) from err

@@ -102,18 +102,18 @@ export const CoverageReconPage: React.FC<Props> = ({ program, findings }) => {
     } finally { setBusy(""); }
   };
 
-  const runCveMatcher = async () => {
+  const runCveMatcher = async (liveSync = false) => {
     if (!program) return;
     setBusy("cve"); setError(""); setNotice(""); setCveResult(null);
     try {
-      const res = await ipc.sendCommand<CVEMatchResult>("intel.match_cves", {
+      const res = await ipc.sendCommand<CVEMatchResult>(liveSync ? "intel.sync_osv_kev" : "intel.match_cves", {
         program_id: program.id,
         ...(cveManifestText.trim() ? { manifest_type: cveManifestType, manifest_content: cveManifestText } : {}),
       });
       setCveResult(res);
-      setNotice(`Evaluated ${res.components_evaluated} components against ${res.catalog_size} local advisories: ${res.match_count} hypotheses (${res.kev_count} CISA KEV).`);
+      setNotice(`Evaluated ${res.components_evaluated} components (${liveSync ? "Live OSV.dev + CISA KEV" : "Local catalog"}): ${res.match_count} hypotheses (${res.kev_count} CISA KEV).`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Local CVE/KEV correlation failed.");
+      setError(err instanceof Error ? err.message : "CVE/KEV correlation failed.");
     } finally { setBusy(""); }
   };
 
@@ -295,9 +295,14 @@ export const CoverageReconPage: React.FC<Props> = ({ program, findings }) => {
           <option value="sbom_json">CycloneDX SBOM.json</option>
         </select>
         <textarea className="form-input" rows={4} placeholder="Optional: paste package.json / requirements.txt / SBOM.json (or leave empty to check fingerprinted program technologies)" value={cveManifestText} onChange={(e) => setCveManifestText(e.target.value)} />
-        <button className="btn btn-primary" onClick={() => void runCveMatcher()} disabled={!program || busy === "cve"}>
-          {busy === "cve" ? "Correlating locally…" : "Match Local CVEs & KEV"}
-        </button>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: ".5rem" }}>
+          <button className="btn btn-primary" onClick={() => void runCveMatcher(false)} disabled={!program || busy === "cve"}>
+            {busy === "cve" ? "Correlating…" : "Match Local CVEs & KEV"}
+          </button>
+          <button className="btn btn-secondary" onClick={() => void runCveMatcher(true)} disabled={!program || busy === "cve"}>
+            Sync Live OSV.dev &amp; CISA KEV
+          </button>
+        </div>
         {cveResult && (
           <div style={{ marginTop: ".7rem", fontSize: ".78rem", display: "grid", gap: ".35rem" }}>
             <div><strong>{cveResult.match_count} hypotheses</strong> ({cveResult.kev_count} CISA KEV) from {cveResult.components_evaluated} components</div>
