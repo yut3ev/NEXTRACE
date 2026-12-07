@@ -24,9 +24,11 @@ from urllib.parse import urljoin, urlsplit
 
 from nextrace.analysis.api_deep_auditor import audit_api_schema_deep
 from nextrace.analysis.csp_dom_auditor import audit_csp_policy
+from nextrace.analysis.dns_email_auditor import audit_dns_email_posture
 from nextrace.analysis.js_analyzer import analyze_js_bundles
 from nextrace.analysis.jwt_analyzer import analyze_jwts
 from nextrace.analysis.tech_fingerprint import fingerprint_from_har
+from nextrace.analysis.tls_dns_auditor import audit_tls_posture
 from nextrace.analysis.web_surface_auditor import audit_http_cache_and_headers
 from nextrace.domain.enums import AssetType, Confidence, EvidenceType, FindingStatus, ScopeStatus, Severity
 from nextrace.domain.models import Asset, AssetObservation, Finding
@@ -47,10 +49,32 @@ _SAFE_DISCOVERY_PATHS: tuple[tuple[str, str], ...] = (
 )
 
 _SCRIPT_SRC_RE = re.compile(r"""<script[^>]+src=["']([^"']+\.js(?:\?[^"']*)?)["']""", re.IGNORECASE)
+_HREF_LINK_RE = re.compile(r"""<a[^>]+href=["']([^"'#]+)["']""", re.IGNORECASE)
+_FORM_BLOCK_RE = re.compile(r"""<form\b([^>]*)>(.*?)</form>""", re.IGNORECASE | re.DOTALL)
+_CSRF_FIELD_RE = re.compile(r"""(?:csrf|xsrf|_token|authenticity_token|__requestverificationtoken|antiforgery)""", re.IGNORECASE)
+_PASSWORD_INPUT_RE = re.compile(r"""<input[^>]+type=["']?password["']?""", re.IGNORECASE)
+_ERROR_LEAK_RE = re.compile(
+    r"""(?:Traceback \(most recent call last\)|SQLSTATE\[[0-9A-Z]+\]|ORA-\d{5}:|Fatal error:.*on line \d+|Unhandled Exception:|Microsoft OLE DB Provider|SyntaxError: Unexpected token)""",
+    re.IGNORECASE,
+)
+_STATIC_EXT_RE = re.compile(r"""\.(?:png|jpe?g|gif|svg|ico|webp|css|woff2?|ttf|eot|pdf|zip|mp4|mp3)$""", re.IGNORECASE)
 _ROBOTS_DISALLOW_RE = re.compile(r"""^\s*Disallow:\s*(/[^\s#]+)""", re.IGNORECASE | re.MULTILINE)
 _SENSITIVE_PATH_RE = re.compile(r"""/(?:admin|internal|debug|metrics|actuator|console|backup|private|graphql|staff|manage)""", re.IGNORECASE)
 _SOURCEMAP_RE = re.compile(r"""//[#@]\s*sourceMappingURL=([^\s'"]+)""", re.IGNORECASE)
 _BENIGN_CORS_ORIGIN = "https://cors-audit-check.invalid"
+
+_DEFAULT_REMEDIATION: Dict[str, str] = {
+    "cors_misconfiguration": "1. Replace dynamic Origin reflection or `*` with an explicit allowlist of trusted origins.\n2. Never combine `Access-Control-Allow-Credentials: true` with unvalidated origins.",
+    "security_misconfiguration": "1. Enforce `Strict-Transport-Security`, `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, and `X-Frame-Options: DENY` (or CSP `frame-ancestors`).\n2. Disable unused HTTP methods such as `TRACE`/`TRACK` at the web server.",
+    "csp_weakness": "1. Remove `'unsafe-inline'`, `'unsafe-eval'`, and wildcard (`*`, `data:`) from `script-src`/`default-src`.\n2. Adopt nonce- or hash-based CSP and add `object-src 'none'; base-uri 'self'; frame-ancestors 'none'`.",
+    "session_management": "Set `HttpOnly`, `Secure` (on HTTPS), and `SameSite=Lax` or `Strict` on all session and authentication cookies.",
+    "cache_poisoning": "1. Add `Cache-Control: private, no-store` on all authenticated or user-specific responses.\n2. Include any forwarding headers honored by the application in `Vary` or strip untrusted forwarding headers at the edge.",
+    "http_desync": "Normalize HTTP/1.1 framing at the reverse proxy and reject requests/responses containing both `Content-Length` and `Transfer-Encoding`.",
+    "info_disclosure": "1. Restrict access to API specifications, source maps (`.js.map`), and debug/admin routes to authorized internal networks.\n2. Remove source maps from production build artifacts.",
+    "csrf_surface": "1. Include a cryptographically random per-session synchronizer CSRF token in every state-changing HTML form.\n2. Combine with `SameSite=Lax`/`Strict` session cookies and server-side `Origin` header validation.",
+    "insecure_transport": "Serve all authentication and password forms exclusively over HTTPS with HSTS enabled and redirect HTTP to HTTPS.",
+    "error_disclosure": "Disable debug/stack-trace output in production, return generic error pages to clients, and log full exception details server-side only.",
+}
 
 
 class LiveSecurityAuditor:
@@ -93,6 +117,7 @@ class LiveSecurityAuditor:
         severity: Severity,
         impact: str,
         evidence_body: str,
+        remediation_md: Optional[str] = None,
     ) -> Dict[str, Any]:
         ev = self.evidence_repo.create_text_evidence(
             program_id=program_id,
@@ -111,6 +136,7 @@ class LiveSecurityAuditor:
                 confidence=Confidence.MEDIUM,
                 status=FindingStatus.NEEDS_REVIEW,
                 impact=self.redactor.redact_text(impact)[:1500],
+                remediation_md=remediation_md or _DEFAULT_REMEDIATION.get(category),
                 evidence_ids=[ev.id],
             )
         )
@@ -122,6 +148,54 @@ class LiveSecurityAuditor:
             "severity": finding.severity.value,
         }
 
+    def _audit_html_forms_and_leaks(
+        self,
+        program_id: str,
+        asset_id: Optional[str],
+        page_url: str,
+        html_text: str,
+        is_https: bool,
+        created_findings: List[Dict[str, Any]],
+    ) -> int:
+        """Inspects HTML forms (CSRF token absence, HTTP password submission) and error/stack-trace leaks."""
+        forms_found = 0
+        page_path = urlsplit(page_url).path or "/"
+        for attrs, inner in _FORM_BLOCK_RE.findall(html_text):
+            forms_found += 1
+            is_post = bool(re.search(r"""method\s*=\s*["']?(?:post|put|delete|patch)["']?""", attrs, re.IGNORECASE))
+            if is_post and not _CSRF_FIELD_RE.search(inner):
+                created_findings.append(self._record_candidate(
+                    program_id,
+                    asset_id,
+                    f"State-Changing Form Without Visible CSRF Token on {page_path}",
+                    "csrf_surface",
+                    Severity.MEDIUM,
+                    f"HTML form on {page_url} uses a state-changing method without a detectable anti-CSRF token field.",
+                    f"Page: {self.redactor.redact_url(page_url)}\nForm snippet: {self.redactor.redact_text(inner[:400])}",
+                ))
+            if not is_https and _PASSWORD_INPUT_RE.search(inner):
+                created_findings.append(self._record_candidate(
+                    program_id,
+                    asset_id,
+                    f"Password Form Served Over Unencrypted HTTP on {page_path}",
+                    "insecure_transport",
+                    Severity.HIGH,
+                    f"Password input field on {page_url} is served over plaintext HTTP, exposing credentials to interception.",
+                    f"Page: {self.redactor.redact_url(page_url)}",
+                ))
+        m_err = _ERROR_LEAK_RE.search(html_text)
+        if m_err:
+            created_findings.append(self._record_candidate(
+                program_id,
+                asset_id,
+                f"Stack Trace / Backend Error Leakage on {page_path}",
+                "error_disclosure",
+                Severity.HIGH,
+                f"Response from {page_url} leaked internal error/stack-trace pattern: '{m_err.group(0)[:120]}'.",
+                f"Page: {self.redactor.redact_url(page_url)}\nMatch: {self.redactor.redact_text(m_err.group(0)[:300])}",
+            ))
+        return forms_found
+
     def audit_url(
         self,
         program_id: str,
@@ -129,6 +203,10 @@ class LiveSecurityAuditor:
         *,
         probe_metadata_paths: bool = True,
         analyze_scripts: bool = True,
+        crawl_internal_pages: bool = True,
+        max_crawl_pages: int = 8,
+        check_tls: bool = True,
+        check_dns_email: bool = True,
     ) -> Dict[str, Any]:
         raw_url = target_url.strip()
         if "://" not in raw_url:
@@ -154,8 +232,11 @@ class LiveSecurityAuditor:
 
         created_findings: List[Dict[str, Any]] = []
         discovered_paths: List[Dict[str, Any]] = []
+        crawled_pages: List[Dict[str, Any]] = []
         tech_names: List[str] = []
         js_summary: Optional[Dict[str, Any]] = None
+        tls_summary: Optional[Dict[str, Any]] = None
+        dns_email_summary: Optional[Dict[str, Any]] = None
 
         with self._build_client() as client:
             # 1. Primary GET with benign Origin to check CORS + headers + cookies + tech + scripts
@@ -429,12 +510,95 @@ class LiveSecurityAuditor:
                         create_candidates=True,
                     )
 
+            # 5. Bounded Same-Origin Link & Form Discovery Crawler
+            if body_text:
+                self._audit_html_forms_and_leaks(program_id, root_asset.id, raw_url, body_text, is_https, created_findings)
+            if crawl_internal_pages and body_text:
+                seen_links: set[str] = {raw_url.rstrip("/")}
+                candidate_links: List[str] = []
+                for href in _HREF_LINK_RE.findall(body_text):
+                    href_clean = href.strip()
+                    if not href_clean or href_clean.lower().startswith(("javascript:", "mailto:", "tel:", "data:")):
+                        continue
+                    full_link = urljoin(raw_url, href_clean).split("#", 1)[0]
+                    lp = urlsplit(full_link)
+                    if lp.netloc.lower() != parsed.netloc.lower():
+                        continue
+                    if _STATIC_EXT_RE.search(lp.path or ""):
+                        continue
+                    norm_key = full_link.rstrip("/")
+                    if norm_key in seen_links:
+                        continue
+                    if not self.scope_guard.evaluate(full_link).is_in_scope:
+                        continue
+                    seen_links.add(norm_key)
+                    candidate_links.append(full_link)
+                    if len(candidate_links) >= max_crawl_pages:
+                        break
+
+                for page_url in candidate_links:
+                    try:
+                        c_resp = client.request("GET", page_url, headers={"User-Agent": "NEXTRACE-Scoped-Auditor/0.1.1"})
+                    except Exception:
+                        continue
+                    c_text = (c_resp.text or "")[:100_000]
+                    ep_asset = self.asset_repo.upsert(
+                        Asset(
+                            program_id=program_id,
+                            asset_type=AssetType.ENDPOINT,
+                            canonical_value=page_url,
+                            display_value=self.redactor.redact_url(page_url),
+                            scope_status=ScopeStatus.IN_SCOPE,
+                            importance=2,
+                        )
+                    )
+                    forms_ct = self._audit_html_forms_and_leaks(
+                        program_id, ep_asset.id, page_url, c_text, page_url.lower().startswith("https://"), created_findings
+                    )
+                    crawled_pages.append({"url": self.redactor.redact_url(page_url), "status": c_resp.status_code, "forms": forms_ct})
+
+        # 6. Automatic TLS Certificate/Cipher Posture (HTTPS targets only)
+        if check_tls and is_https:
+            try:
+                tls_summary = audit_tls_posture(
+                    program_id=program_id,
+                    host=parsed.hostname or decision.canonical_host,
+                    scope_guard=self.scope_guard,
+                    port=parsed.port or 443,
+                    finding_repo=self.finding_repo,
+                    evidence_repo=self.evidence_repo,
+                    create_candidates=True,
+                )
+                for t_issue in tls_summary.get("issues", []):
+                    created_findings.append({"title": t_issue["title"], "category": "tls_posture", "severity": t_issue["severity"]})
+            except Exception:
+                tls_summary = None
+
+        # 7. Automatic DNS / Email Security Posture (SPF, DMARC, CAA — skipped for IPs/localhost)
+        if check_dns_email:
+            try:
+                dns_email_summary = audit_dns_email_posture(
+                    decision.canonical_host,
+                    program_id=program_id,
+                    scope_guard=self.scope_guard,
+                    finding_repo=self.finding_repo,
+                    evidence_repo=self.evidence_repo,
+                    create_candidates=True,
+                )
+                for d_issue in dns_email_summary.get("issues", []):
+                    created_findings.append({"title": d_issue["title"], "category": "dns_email_security", "severity": d_issue["severity"]})
+            except Exception:
+                dns_email_summary = None
+
         return {
             "target_url": self.redactor.redact_url(raw_url),
             "canonical_host": decision.canonical_host,
             "status_code": resp.status_code,
             "technologies": tech_names,
             "discovered_paths": discovered_paths,
+            "crawled_pages": crawled_pages,
+            "tls_posture": tls_summary,
+            "dns_email_posture": dns_email_summary,
             "js_analysis": {
                 "files": js_summary["files_analyzed"],
                 "endpoints": len(js_summary["endpoints"]),
@@ -442,5 +606,5 @@ class LiveSecurityAuditor:
             } if js_summary else None,
             "created_findings": created_findings,
             "finding_count": len(created_findings) + (js_summary["created_candidate_findings"] if js_summary else 0),
-            "notice": "Non-destructive scoped posture audit complete. All findings are recorded as candidates requiring human verification.",
+            "notice": "Non-destructive scoped posture audit complete. All findings are recorded as candidates with remediation guidance requiring human verification.",
         }

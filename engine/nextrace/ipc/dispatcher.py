@@ -14,6 +14,7 @@ from nextrace.analysis.cloud_iam_auditor import audit_cloud_iam_config
 from nextrace.analysis.correlation_engine import synthesize_attack_chains
 from nextrace.analysis.csp_dom_auditor import audit_csp_policy
 from nextrace.analysis.cve_matcher import match_local_cves, query_live_osv_and_kev
+from nextrace.analysis.dns_email_auditor import audit_dns_email_posture
 from nextrace.analysis.har_auditor import audit_har_passive
 from nextrace.analysis.iac_auditor import audit_iac_files
 from nextrace.analysis.js_analyzer import analyze_js_bundles
@@ -152,6 +153,7 @@ class CommandDispatcher:
             "analysis.cloud_iam_audit": self._cmd_analysis_cloud_iam_audit,
             "analysis.cicd_audit": self._cmd_analysis_cicd_audit,
             "analysis.web_surface_audit": self._cmd_analysis_web_surface_audit,
+            "analysis.dns_email_audit": self._cmd_analysis_dns_email_audit,
             "lab.auth_compare": self._cmd_lab_auth_compare,
             "lab.auth_matrix_batch": self._cmd_lab_auth_matrix_batch,
             "audit.live_posture": self._cmd_audit_live_posture,
@@ -2051,3 +2053,26 @@ class CommandDispatcher:
             evidence_repo=self._get_evidence_repo() if persist else None,
             persist_findings=persist,
         )
+
+    def _cmd_analysis_dns_email_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        domain = str(payload.get("domain") or "").strip()
+        if not domain:
+            raise IPCError("INVALID_ARGUMENTS", "domain is required")
+        guard = None
+        if program_id is not None:
+            if self.program_repo.get(str(program_id)) is None:
+                raise IPCError("NOT_FOUND", "Program does not exist")
+            guard = ScopeGuard(self.scope_repo.list_by_program(str(program_id)))
+        persist = bool(payload.get("create_candidates", False))
+        try:
+            return audit_dns_email_posture(
+                domain=domain,
+                program_id=str(program_id) if program_id else None,
+                scope_guard=guard,
+                finding_repo=self.finding_repo if persist else None,
+                evidence_repo=self._get_evidence_repo() if persist else None,
+                create_candidates=persist,
+            )
+        except PermissionError as err:
+            raise IPCError("SCOPE_DENIED", str(err)) from err

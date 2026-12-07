@@ -203,3 +203,9 @@
 - [x] Upgraded `LiveSecurityAuditor` to automatically chain `audit_api_schema_deep` on discovered OpenAPI specs, parse `robots.txt` sensitive paths, probe `.js.map` source maps, and run passive JWT checks.
 - [x] Added `urls` payload support in `_cmd_lab_auth_matrix_batch` and `run_live_audit`/`run_osint` aliases in `_cmd_pipeline_run`.
 - [x] Added real unmocked localhost E2E integration test (`engine/tests/test_stage16_live_end_to_end.py`).
+
+## Stage 17 — Same-Origin Link & Form Crawler, DNS/Email Security (SPF/DMARC/CAA), Automatic TLS Posture & Remediation Guidance
+- [x] Added DNS & Email Security Posture Auditor (`engine/nextrace/analysis/dns_email_auditor.py`) for SPF, DMARC, and CAA checks + IPC `analysis.dns_email_audit`.
+- [x] Added bounded Same-Origin Link & Form Discovery Crawler inside `LiveSecurityAuditor` (`engine/nextrace/http/live_auditor.py`) detecting missing CSRF tokens on state-changing forms, HTTP password forms, and stack-trace/SQL error leakage.
+- [x] Chained automatic TLS Certificate/Cipher Posture and DNS/Email Security checks into `LiveSecurityAuditor` and populated actionable `remediation_md` on every generated finding.
+- [x] Added `engine/tests/test_stage17_crawler_dns_remediation.py`.
