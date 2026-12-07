@@ -10,10 +10,12 @@ from nextrace.storage.repositories import AuditRepository, EvidenceRepository, F
 
 
 _REVIEWABLE_STATUSES = {
+    FindingStatus.CANDIDATE,
     FindingStatus.NEEDS_REVIEW,
     FindingStatus.VERIFIED,
     FindingStatus.FALSE_POSITIVE,
     FindingStatus.ACCEPTED_RISK,
+    FindingStatus.FIXED,
     FindingStatus.REOPENED,
 }
 
