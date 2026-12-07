@@ -19,7 +19,7 @@ _JS_ROUTE_ASSIGNMENT_PATTERN = re.compile(
     r"""(?:url|uri|endpoint|apiUrl|baseURL|route)\s*[:=]\s*["']([^"']{1,4096})["']""",
     re.IGNORECASE,
 )
-_SOURCE_MAP_PATTERN = re.compile(r"sourceMappingURL\\s*=\\s*([^\\s*]+)", re.IGNORECASE)
+_SOURCE_MAP_PATTERN = re.compile(r"sourceMappingURL\s*=\s*([^\s*]+)", re.IGNORECASE)
 
 
 def _normalize_offline_reference(raw: str, base_url: str) -> str:
