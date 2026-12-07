@@ -143,35 +143,30 @@ class LocalLabEgressBackend:
 
 @dataclass(frozen=True)
 class WindowsFirewallEgressBackend:
-    """Opt-in Windows Firewall egress verification backend (NEXTRACE_EGRESS_BACKEND=windows_firewall).
+    """Placeholder for future Windows process-bound egress enforcement.
 
-    Requires Windows with an elevated administrative token and netsh.exe.
-    Remains fail-closed when non-elevated or unavailable.
+    Administrator privileges and the presence of netsh do NOT prove that a
+    child process is restricted to the approved target addresses. Until a
+    process-bound WFP/Firewall policy can be installed, verified, and removed
+    safely, this backend deliberately refuses all active execution.
     """
 
-    name: str = "windows-firewall-allowlist"
+    name: str = "windows-firewall-not-implemented"
     netsh_binary: str = "netsh"
 
     def verify(self) -> tuple[bool, str]:
         if os.name != "nt":
             return False, "Windows Firewall backend is only available on Windows"
-        if shutil.which(self.netsh_binary) is None:
-            return False, "netsh.exe is unavailable on PATH"
-        try:
-            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
-        except Exception:
-            is_admin = False
-        if not is_admin:
-            return False, "Windows Firewall egress backend requires an elevated Administrator session; active tools remain fail-closed"
-        return True, "Windows Firewall administrative capability verified"
+        return False, (
+            "Windows process-bound egress enforcement is not implemented; "
+            "Administrator access and netsh availability are insufficient. "
+            "Active tools remain fail-closed."
+        )
 
     def wrap_argv(self, argv: Sequence[str], allowed_addresses: Sequence[str]) -> list[str]:
-        if not argv or any("\x00" in item for item in argv):
-            raise ValueError("Cannot wrap an empty or invalid argv")
-        normalized = sorted({str(ipaddress.ip_address(value)) for value in allowed_addresses})
-        if not normalized:
-            raise ValueError("An explicit egress allowlist is required")
-        return list(argv)
+        raise RuntimeError(
+            "Refusing to launch: Windows process-bound egress enforcement is not implemented"
+        )
 
 
 class NetworkEgressPolicy:
@@ -200,7 +195,7 @@ class NetworkEgressPolicy:
             "active_allowed": decision.allowed,
             "enforcement": decision.enforcement,
             "reason": decision.reason,
-            "supported_backends": ["systemd (Linux)", "windows_firewall (Windows Admin)", "local_lab (Loopback/RFC1918 only)"],
+            "supported_backends": ["systemd (Linux; requires verified systemd-run policy)", "local_lab (target-address validation only; not a process firewall)", "windows_firewall (not implemented; fail-closed)"],
         }
 
     def evaluate(self, network_activity: str | None) -> EgressDecision:
