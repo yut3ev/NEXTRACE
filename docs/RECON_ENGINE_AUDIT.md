@@ -130,3 +130,17 @@ Keep the current domain models, repositories, API contracts, ScopeGuard, and ada
 - `docs/SECURITY_BOUNDARIES.md`
 - `docs/TEST_RESULTS.md`
 - `config/tool-manifest.yaml` (referenced by registry and tests)
+
+## Incremental implementation update — analyst verification workflow
+
+The current branch adds a human review gate on top of the existing candidate-finding pipeline:
+
+- `engine/nextrace/analysis/finding_review.py` centralizes analyst decisions and redacts review text before persistence.
+- A finding can only become `verified` when it has at least one linked evidence item that belongs to the same program and remains readable from the evidence store.
+- Verification also requires explicit actual behavior, expected behavior, and reproducible steps. Scanner output or a severity label alone is insufficient.
+- `false_positive`, `accepted_risk`, `needs_review`, and `reopened` decisions require a non-empty analyst reason.
+- `FindingRepository.update_review` persists the status and structured review details atomically.
+- The existing `findings.update_status` IPC command is retained and extended with optional `actual_behavior`, `expected_behavior`, `reproduction_steps_md`, `remediation_md`, and `actor` fields. Its response shape remains the existing Finding model.
+- When configured, the audit repository records the analyst status transition.
+
+This is a workflow guardrail, not a claim that a vulnerability was independently proven by automation. The analyst remains responsible for reviewing the evidence and deciding whether the reproduction is safe and valid.
