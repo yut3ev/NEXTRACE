@@ -312,9 +312,19 @@ export interface PipelineStageResult {
   detail: string;
 }
 
+export interface AttackChainItem {
+  id: string;
+  title: string;
+  severity: string;
+  steps: string[];
+  finding_ids: string[];
+  verification_priority: string;
+}
+
 export interface PipelineIntelligenceSummary {
   program_id: string;
   program_name: string;
+  posture_score?: number;
   counts: {
     total_assets: number;
     in_scope_assets: number;
@@ -324,6 +334,7 @@ export interface PipelineIntelligenceSummary {
     cve_hypotheses: number;
     cisa_kev_alerts: number;
     planned_tests: number;
+    attack_chains?: number;
   };
   prioritized_targets: Array<{
     asset_id: string;
@@ -334,6 +345,7 @@ export interface PipelineIntelligenceSummary {
     recommended_actions: string[];
   }>;
   cve_hypotheses: CVEMatchResult["hypotheses"];
+  attack_chains?: AttackChainItem[];
   smart_test_matrix: Array<{
     asset_id: string;
     asset_value: string;

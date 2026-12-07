@@ -14,6 +14,7 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from nextrace.adapters.registry import ToolRegistry
+from nextrace.analysis.correlation_engine import synthesize_attack_chains
 from nextrace.analysis.cve_matcher import match_local_cves, query_live_osv_and_kev
 from nextrace.analysis.surface_graph import build_attack_surface_graph
 from nextrace.domain.enums import AssetType, JobStatus, JobType, ScopeStatus
@@ -94,10 +95,12 @@ def score_and_prioritize_program(
             })
 
     prioritized_targets.sort(key=lambda item: (-item["priority_score"], item["value"]))
+    chains_report = synthesize_attack_chains(assets, findings, cve_report["hypotheses"])
 
     return {
         "program_id": program.id,
         "program_name": program.name,
+        "posture_score": chains_report["posture_score"],
         "counts": {
             "total_assets": len(assets),
             "in_scope_assets": len(in_scope_assets),
@@ -107,9 +110,11 @@ def score_and_prioritize_program(
             "cve_hypotheses": cve_report["match_count"],
             "cisa_kev_alerts": cve_report["kev_count"],
             "planned_tests": len(plan_items),
+            "attack_chains": chains_report["chain_count"],
         },
         "prioritized_targets": prioritized_targets[:15],
         "cve_hypotheses": cve_report["hypotheses"][:15],
+        "attack_chains": chains_report["chains"],
         "smart_test_matrix": plan_items[:15],
         "graph_summary": graph["summary"],
     }

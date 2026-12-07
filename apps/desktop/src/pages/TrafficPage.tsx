@@ -81,6 +81,20 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
   const [multiFormat, setMultiFormat] = useState("burp_xml");
   const [multiBusy, setMultiBusy] = useState(false);
   const [multiNotice, setMultiNotice] = useState("");
+
+  // Deep API/GraphQL Auditor & JWT Token Auditor
+  const [apiAudit, setApiAudit] = useState<{
+    schema_type: string;
+    issue_count: number;
+    high_severity_count: number;
+    issues: Array<{ owasp_api: string; severity: string; title: string; target: string; detail: string }>;
+  } | null>(null);
+  const [jwtInput, setJwtInput] = useState("");
+  const [jwtAudit, setJwtAudit] = useState<{
+    tokens_found: number;
+    issue_count: number;
+    issues: Array<{ severity: string; title: string; detail: string }>;
+  } | null>(null);
   const active = useMemo(() => rows.find((x) => x.id === selected) || rows[0], [rows, selected]);
   const spec = documents.find((file) => file.kind === "openapi")?.document;
   const har = documents.find((file) => file.kind === "har")?.document;
@@ -228,6 +242,40 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
     }
   };
 
+  const runApiDeepAudit = async (createCandidates: boolean) => {
+    const oaDoc = documents.find((d) => d.kind === "openapi");
+    if (!oaDoc) return;
+    setError("");
+    try {
+      const res = await ipc.sendCommand<NonNullable<typeof apiAudit>>("analysis.api_deep_audit", {
+        program_id: program?.id,
+        content: oaDoc.rawText,
+        create_candidates: createCandidates,
+      });
+      setApiAudit(res);
+      if (createCandidates) onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Deep API security audit failed.");
+    }
+  };
+
+  const runJwtAudit = async (createCandidates: boolean) => {
+    const sourceText = jwtInput.trim() || documents.find((d) => d.kind === "har")?.rawText || "";
+    if (!sourceText) return;
+    setError("");
+    try {
+      const res = await ipc.sendCommand<NonNullable<typeof jwtAudit>>("analysis.jwt_audit", {
+        program_id: program?.id,
+        content: sourceText,
+        create_candidates: createCandidates,
+      });
+      setJwtAudit(res);
+      if (createCandidates) onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "JWT security audit failed.");
+    }
+  };
+
   return <div className="page-body">
     <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem", gap: "1rem" }}>
       <div><h2 style={{ fontSize: "1.4rem", fontWeight: 700 }}>Traffic &amp; API Explorer</h2><p style={{ color: "var(--text-secondary)", fontSize: ".85rem" }}>Inspect imported HAR/OpenAPI data{program ? " for " + program.name : ""}. No live requests are sent.</p></div>
@@ -239,6 +287,11 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
             <button className="btn btn-primary" onClick={() => void persistToDatabase()} disabled={!program || saving}>
               <Database size={16} /> {saving ? "Saving…" : "Save to Workspace DB"}
             </button>
+            {documents.some((d) => d.kind === "openapi") && (
+              <button className="btn btn-secondary" onClick={() => void runApiDeepAudit(false)}>
+                <ShieldAlert size={15} /> Deep API Audit
+              </button>
+            )}
             {documents.some((d) => d.kind === "har") && (
               <>
                 <button className="btn btn-secondary" onClick={() => void runHarPassiveAudit(false)}>
@@ -272,6 +325,26 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
       <div className="table-container"><table className="data-table"><thead><tr><th>Method</th><th>URL / Path</th><th>Status</th><th>Time</th></tr></thead><tbody>{rows.map((x) => <tr key={x.id} onClick={() => setSelected(x.id)} style={{ cursor: "pointer", background: active?.id === x.id ? "var(--bg-surface)" : undefined }}><td>{x.method}</td><td style={{ fontFamily: "var(--font-mono)", fontSize: ".78rem", wordBreak: "break-all" }}>{x.url}</td><td>{x.status}</td><td>{x.duration}</td></tr>)}</tbody></table></div>
       {active && <div className="card"><strong>Imported Evidence</strong><span className="badge badge-in-scope">Secrets redacted</span><label className="form-label">Request Headers</label><pre className="code-panel">{JSON.stringify(active.headers, null, 2)}</pre><label className="form-label">Response / Operation Details</label><pre className="code-panel">{active.responseBody || "(empty)"}</pre></div>}
     </div>}
+
+    {apiAudit && (
+      <section className="card" style={{ marginTop: "1.25rem" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <strong>Deep OWASP API/GraphQL Audit ({apiAudit.issue_count} issues · {apiAudit.high_severity_count} high/critical)</strong>
+          {program && apiAudit.issue_count > 0 && (
+            <button className="btn btn-secondary" style={{ fontSize: ".78rem" }} onClick={() => void runApiDeepAudit(true)}>
+              Save as Candidate Findings
+            </button>
+          )}
+        </div>
+        <div style={{ display: "grid", gap: ".45rem" }}>
+          {apiAudit.issues.slice(0, 20).map((item, idx) => (
+            <div key={idx} style={{ fontSize: ".8rem", borderLeft: "3px solid var(--error)", paddingLeft: ".6rem" }}>
+              <span className={`badge badge-${item.severity}`}>{item.severity}</span> <span className="badge badge-unrated">{item.owasp_api}</span> <strong>{item.title}</strong> — {item.detail}
+            </div>
+          ))}
+        </div>
+      </section>
+    )}
 
     {harAudit && (
       <section className="card" style={{ marginTop: "1.25rem" }}>
@@ -361,6 +434,36 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
           </button>
         </div>
         {multiNotice && <div className="notice notice-success" style={{ marginTop: ".65rem" }}>{multiNotice}</div>}
+      </div>
+      <div className="card">
+        <div style={{ display: "flex", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <ShieldAlert size={17} color="var(--accent)" />
+          <h3 style={{ fontSize: ".98rem", fontWeight: 600 }}>Deep JWT &amp; Session Token Auditor</h3>
+        </div>
+        <p style={{ fontSize: ".8rem", color: "var(--text-secondary)", marginBottom: ".6rem" }}>
+          Paste a JWT (or leave blank to extract JWTs from the loaded HAR). Checks <code>alg:none</code>, <code>jku/x5u/kid</code>, expiry, and leaked sensitive payload claims offline.
+        </p>
+        <textarea className="form-input" rows={2} placeholder="Paste JWT or Authorization header (raw signatures are never stored)..." value={jwtInput} onChange={(e) => setJwtInput(e.target.value)} style={{ marginBottom: ".5rem" }} />
+        <div style={{ display: "flex", flexWrap: "wrap", gap: ".5rem" }}>
+          <button className="btn btn-secondary" onClick={() => void runJwtAudit(false)} disabled={!jwtInput.trim() && !documents.some((d) => d.kind === "har")}>
+            Audit JWTs Offline
+          </button>
+          {program && (
+            <button className="btn btn-secondary" onClick={() => void runJwtAudit(true)} disabled={!jwtInput.trim() && !documents.some((d) => d.kind === "har")}>
+              Audit &amp; Save Findings
+            </button>
+          )}
+        </div>
+        {jwtAudit && (
+          <div style={{ marginTop: ".65rem", fontSize: ".78rem", display: "grid", gap: ".35rem" }}>
+            <div><strong>{jwtAudit.tokens_found} token(s)</strong> analyzed · <strong>{jwtAudit.issue_count} issue(s)</strong></div>
+            {jwtAudit.issues.map((item, idx) => (
+              <div key={idx} style={{ borderLeft: "3px solid var(--error)", paddingLeft: ".5rem" }}>
+                <span className={`badge badge-${item.severity}`}>{item.severity}</span> <strong>{item.title}</strong>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </section>
   </div>;

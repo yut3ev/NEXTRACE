@@ -8,11 +8,15 @@ from typing import Any, Callable, Dict, List, Optional
 
 from nextrace.ai.consent_pipeline import ConsentPipeline
 from nextrace.ai.gemini_provider import GeminiProvider
+from nextrace.analysis.api_deep_auditor import audit_api_schema_deep
+from nextrace.analysis.correlation_engine import synthesize_attack_chains
 from nextrace.analysis.cve_matcher import match_local_cves, query_live_osv_and_kev
 from nextrace.analysis.har_auditor import audit_har_passive
 from nextrace.analysis.js_analyzer import analyze_js_bundles
+from nextrace.analysis.jwt_analyzer import analyze_jwts
 from nextrace.analysis.surface_graph import build_attack_surface_graph
 from nextrace.analysis.tech_fingerprint import fingerprint_from_har
+from nextrace.analysis.tls_dns_auditor import audit_tls_posture, inspect_cname_takeover_candidates
 from nextrace.domain.diff import calculate_asset_diff
 from nextrace.domain.enums import (
     AnalysisType,
@@ -128,9 +132,14 @@ class CommandDispatcher:
             "analysis.js_offline": self._cmd_analysis_js_offline,
             "analysis.har_audit": self._cmd_analysis_har_audit,
             "analysis.tech_fingerprint": self._cmd_analysis_tech_fingerprint,
+            "analysis.jwt_audit": self._cmd_analysis_jwt_audit,
+            "analysis.api_deep_audit": self._cmd_analysis_api_deep_audit,
+            "analysis.attack_chains": self._cmd_analysis_attack_chains,
+            "analysis.cname_takeover": self._cmd_analysis_cname_takeover,
             "lab.auth_compare": self._cmd_lab_auth_compare,
             "lab.auth_matrix_batch": self._cmd_lab_auth_matrix_batch,
             "audit.live_posture": self._cmd_audit_live_posture,
+            "audit.tls_posture": self._cmd_audit_tls_posture,
             "graph.surface": self._cmd_graph_surface,
             "intel.match_cves": self._cmd_intel_match_cves,
             "intel.sync_osv_kev": self._cmd_intel_sync_osv_kev,
@@ -1622,3 +1631,89 @@ class CommandDispatcher:
             )
         except Exception as err:
             raise IPCError("INTEL_ERROR", RedactionEngine().redact_text(str(err))) from err
+
+    def _cmd_analysis_jwt_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        raw_text = str(payload.get("content") or "")
+        if not raw_text.strip():
+            raise IPCError("INVALID_ARGUMENTS", "content containing one or more JWTs is required")
+        create_candidates = bool(payload.get("create_candidates", False))
+        ev_repo = self._get_evidence_repo() if create_candidates else None
+        return analyze_jwts(
+            raw_text=raw_text,
+            program_id=str(program_id) if program_id else None,
+            finding_repo=self.finding_repo if create_candidates else None,
+            evidence_repo=ev_repo,
+            create_candidates=create_candidates,
+        )
+
+    def _cmd_analysis_api_deep_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        raw_content = str(payload.get("content") or "")
+        create_candidates = bool(payload.get("create_candidates", False))
+        ev_repo = self._get_evidence_repo() if create_candidates else None
+        try:
+            return audit_api_schema_deep(
+                raw_content=raw_content,
+                program_id=str(program_id) if program_id else None,
+                finding_repo=self.finding_repo if create_candidates else None,
+                evidence_repo=ev_repo,
+                create_candidates=create_candidates,
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
+    def _cmd_analysis_attack_chains(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        assets = self.asset_repo.list_by_program(program_id)
+        findings = self.finding_repo.list_by_program(program_id)
+        return synthesize_attack_chains(assets, findings)
+
+    def _cmd_analysis_cname_takeover(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        records = payload.get("records")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if not isinstance(records, list) or len(records) > 500:
+            raise IPCError("INVALID_ARGUMENTS", "records must be a list of up to 500 {host, cname} objects")
+        guard = ScopeGuard(self.scope_repo.list_by_program(program_id))
+        candidates = inspect_cname_takeover_candidates(records, guard)
+        return {"count": len(candidates), "candidates": candidates, "network_used": False}
+
+    def _cmd_audit_tls_posture(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        host = payload.get("host")
+        port = int(payload.get("port") or 443)
+        if payload.get("active_approved") is not True:
+            raise IPCError("APPROVAL_REQUIRED", "Explicit active_approved=true is required for live TLS inspection")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if not isinstance(host, str) or not host.strip():
+            raise IPCError("INVALID_ARGUMENTS", "host is required")
+        guard = ScopeGuard(self.scope_repo.list_by_program(program_id))
+        try:
+            return audit_tls_posture(
+                program_id=program_id,
+                host=host.strip(),
+                scope_guard=guard,
+                port=port,
+                finding_repo=self.finding_repo,
+                evidence_repo=self._get_evidence_repo(),
+                create_candidates=bool(payload.get("create_candidates", True)),
+            )
+        except ScopeDenialError as err:
+            raise IPCError("SCOPE_DENIED", str(err)) from err
+        except Exception as err:
+            raise IPCError("TLS_AUDIT_FAILED", RedactionEngine().redact_text(str(err))) from err

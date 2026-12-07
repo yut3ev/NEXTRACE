@@ -237,6 +237,35 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         )}
       </section>
 
+      {/* Synthesized Cross-Source Attack Chains */}
+      {intelligence && intelligence.attack_chains && intelligence.attack_chains.length > 0 && (
+        <section className="card" style={{ marginBottom: "1.25rem", borderLeft: "4px solid var(--error)" }}>
+          <div className="panel-heading" style={{ marginBottom: "0.75rem" }}>
+            <div>
+              <span className="section-kicker">CORRELATED RISK PATHS · POSTURE SCORE {intelligence.posture_score ?? 100}/100</span>
+              <h3>Synthesized Attack Chains ({intelligence.attack_chains.length})</h3>
+            </div>
+            <button className="text-action" onClick={() => onNavigate("findings")}>Triage Findings <ArrowRight size={13}/></button>
+          </div>
+          <div style={{ display: "grid", gap: "0.65rem" }}>
+            {intelligence.attack_chains.map((chain) => (
+              <div key={chain.id} className="finding-preview" style={{ display: "grid", gap: "0.3rem" }}>
+                <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "0.5rem" }}>
+                  <strong>{chain.title}</strong>
+                  <div style={{ display: "flex", gap: "0.4rem" }}>
+                    <span className={`badge badge-${chain.severity}`}>{chain.severity}</span>
+                    <span className="badge badge-unrated">{chain.verification_priority}</span>
+                  </div>
+                </div>
+                <ol style={{ margin: "0.2rem 0 0 1.2rem", fontSize: "0.78rem", color: "var(--text-secondary)" }}>
+                  {chain.steps.map((s, idx) => <li key={idx}>{s}</li>)}
+                </ol>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Prioritized High-Value Targets from Smart Intelligence */}
       {intelligence && intelligence.prioritized_targets.length > 0 && (
         <section className="card" style={{ marginBottom: "1.25rem" }}>

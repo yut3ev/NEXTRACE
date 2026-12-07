@@ -2,6 +2,13 @@
 
 > The coding agent must update this file based on actual repository state and test outcomes. Do not mark tasks DONE without evidence.
 
+## Stage 13 — Deep Security Analyzers: JWT, OWASP API/GraphQL, TLS/Takeover & Attack Chain Correlation (2026-12-07)
+- [x] Deep JWT & Session Token Auditor (`engine/nextrace/analysis/jwt_analyzer.py` + `analysis.jwt_audit`): detects `alg:none`/unsigned tokens, `jku`/`x5u`/`jwk`/suspicious `kid`, missing/long `exp`, missing `iss`/`aud`, and sensitive payload leaks offline without storing raw signatures.
+- [x] Deep OpenAPI & GraphQL Auditor (`engine/nextrace/analysis/api_deep_auditor.py` + `analysis.api_deep_audit`): flags OWASP API Top 10 patterns including Mass Assignment (`API3`), Excessive Data Exposure (`API3`), Unprotected/Admin operations (`API5`), SSRF/Redirect parameter sinks (`API7`), and GraphQL privileged mutations/introspection.
+- [x] TLS & Subdomain Takeover Auditor (`engine/nextrace/analysis/tls_dns_auditor.py` + `audit.tls_posture` / `analysis.cname_takeover`): inspects deprecated TLS versions, weak ciphers, expired/expiring certs, and 16 cloud/SaaS dangling CNAME takeover fingerprints.
+- [x] Cross-Source Attack Chain & Posture Score Engine (`engine/nextrace/analysis/correlation_engine.py` + `analysis.attack_chains`): correlates CORS+Session/JWT, API/BOLA+Mass Assignment, CISA KEV+Reachable Assets, and Secrets+Internal Surface into prioritized P0/P1 chains surfaced directly on the Command Center Dashboard (`OverviewPage.tsx`).
+- [x] Add `engine/tests/test_stage13_deep_patterns.py` and verify: Engine Ruff passed; Engine Pytest `165 passed, 2 skipped`; Desktop `npx tsc --noEmit` & `npm run build` passed.
+
 ## Stage 12 — Built-in Live Scoped Security Auditor, Batch BOLA Matrix & Live OSV/CISA KEV Sync (2026-12-07)
 - [x] Implement cross-platform Built-in Scoped Security Auditor (`engine/nextrace/http/live_auditor.py`) using DNS-pinned `HardenedHttpClient`: live CORS reflection check, missing security headers, insecure `Set-Cookie` flags, `OPTIONS` TRACE/TRACK check, live technology fingerprinting, safe metadata/OpenAPI discovery (`/robots.txt`, `/openapi.json`, `/swagger.json`, `/v3/api-docs`), and same-origin JS bundle extraction & secret/route analysis — persisting SHA-256 redacted Evidence + Candidate Findings.
 - [x] Add Batch Auth-Matrix / BOLA Runner (`ScopedReplayLab.compare_batch` + `lab.auth_matrix_batch`) testing up to 25 in-scope endpoints across multiple identities and auto-creating evidence-backed BOLA candidate findings.
