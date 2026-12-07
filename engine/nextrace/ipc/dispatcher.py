@@ -9,6 +9,8 @@ from typing import Any, Callable, Dict, List, Optional
 from nextrace.ai.consent_pipeline import ConsentPipeline
 from nextrace.ai.gemini_provider import GeminiProvider
 from nextrace.analysis.api_deep_auditor import audit_api_schema_deep
+from nextrace.analysis.cicd_auditor import audit_cicd_config
+from nextrace.analysis.cloud_iam_auditor import audit_cloud_iam_config
 from nextrace.analysis.correlation_engine import synthesize_attack_chains
 from nextrace.analysis.csp_dom_auditor import audit_csp_policy
 from nextrace.analysis.cve_matcher import match_local_cves, query_live_osv_and_kev
@@ -21,6 +23,7 @@ from nextrace.analysis.sast_analyzer import analyze_source_sast
 from nextrace.analysis.surface_graph import build_attack_surface_graph
 from nextrace.analysis.tech_fingerprint import fingerprint_from_har
 from nextrace.analysis.tls_dns_auditor import audit_tls_posture, inspect_cname_takeover_candidates
+from nextrace.analysis.web_surface_auditor import audit_har_web_surface
 from nextrace.domain.diff import calculate_asset_diff
 from nextrace.domain.enums import (
     AnalysisType,
@@ -144,6 +147,9 @@ class CommandDispatcher:
             "analysis.iac_audit": self._cmd_analysis_iac_audit,
             "analysis.oauth_logic_audit": self._cmd_analysis_oauth_logic_audit,
             "analysis.csp_audit": self._cmd_analysis_csp_audit,
+            "analysis.cloud_iam_audit": self._cmd_analysis_cloud_iam_audit,
+            "analysis.cicd_audit": self._cmd_analysis_cicd_audit,
+            "analysis.web_surface_audit": self._cmd_analysis_web_surface_audit,
             "lab.auth_compare": self._cmd_lab_auth_compare,
             "lab.auth_matrix_batch": self._cmd_lab_auth_matrix_batch,
             "audit.live_posture": self._cmd_audit_live_posture,
@@ -1779,3 +1785,64 @@ class CommandDispatcher:
 
     def _cmd_analysis_csp_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return audit_csp_policy(str(payload.get("csp_header") or ""))
+
+    def _cmd_analysis_cloud_iam_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        content = str(payload.get("content") or "")
+        if not content.strip():
+            raise IPCError("INVALID_ARGUMENTS", "content is required")
+        filename = str(payload.get("filename") or "policy.json")
+        persist = bool(payload.get("create_candidates", False))
+        return audit_cloud_iam_config(
+            content=content,
+            filename=filename,
+            program_id=str(program_id) if program_id else None,
+            finding_repo=self.finding_repo if persist else None,
+            evidence_repo=self._get_evidence_repo() if persist else None,
+            persist_findings=persist,
+        )
+
+    def _cmd_analysis_cicd_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        content = str(payload.get("content") or "")
+        if not content.strip():
+            raise IPCError("INVALID_ARGUMENTS", "content is required")
+        filename = str(payload.get("filename") or ".github/workflows/ci.yml")
+        persist = bool(payload.get("create_candidates", False))
+        return audit_cicd_config(
+            content=content,
+            filename=filename,
+            program_id=str(program_id) if program_id else None,
+            finding_repo=self.finding_repo if persist else None,
+            evidence_repo=self._get_evidence_repo() if persist else None,
+            persist_findings=persist,
+        )
+
+    def _cmd_analysis_web_surface_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        import json as _json
+
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        raw = payload.get("content")
+        if isinstance(raw, str):
+            try:
+                har_data = _json.loads(raw)
+            except ValueError as err:
+                raise IPCError("INVALID_ARGUMENTS", f"Invalid HAR JSON: {err}") from err
+        elif isinstance(raw, dict):
+            har_data = raw
+        else:
+            raise IPCError("INVALID_ARGUMENTS", "HAR JSON content is required")
+        persist = bool(payload.get("create_candidates", False))
+        return audit_har_web_surface(
+            har_data=har_data,
+            program_id=str(program_id) if program_id else None,
+            finding_repo=self.finding_repo if persist else None,
+            evidence_repo=self._get_evidence_repo() if persist else None,
+            persist_findings=persist,
+        )

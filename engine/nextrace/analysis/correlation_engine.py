@@ -102,6 +102,83 @@ def synthesize_attack_chains(
             "verification_priority": "P1",
         })
 
+    # Chain 5: Cloud IAM / Container Escape & Lateral Movement
+    cloud_iac_hits = has_cat("cloud_iam_misconfiguration", "iac_misconfiguration")
+    rce_or_secret = has_cat("sast_command_injection", "sast_deserialization", "secret_exposure")
+    if cloud_iac_hits and rce_or_secret:
+        chains.append({
+            "id": "chain-cloud-iac-lateral-movement",
+            "title": "Code/Secret Weakness → Cloud IAM / Container Privilege Escalation Chain",
+            "severity": "critical",
+            "steps": [
+                f"Initial Foothold Candidate ({rce_or_secret[0].title})",
+                f"Over-Privileged Cloud/Container Config ({cloud_iac_hits[0].title})",
+                "Combined impact: workload compromise can escalate to host/cluster or cloud account takeover.",
+            ],
+            "finding_ids": [f.id for f in (rce_or_secret[:2] + cloud_iac_hits[:2])],
+            "verification_priority": "P0",
+        })
+
+    # Chain 6: OAuth / Token Hijack via Open Redirect or CSP/XSS Weakness
+    oauth_hits = has_cat("oauth_misconfiguration")
+    client_hijack = has_cat("open_redirect", "csp_weakness", "sast_xss")
+    if oauth_hits and client_hijack:
+        chains.append({
+            "id": "chain-oauth-token-hijack",
+            "title": "OAuth Weakness + Open Redirect / Client-Side Script Bypass Chain",
+            "severity": "critical",
+            "steps": [
+                f"OAuth Flow Weakness ({oauth_hits[0].title})",
+                f"Redirect/Script Control Gap ({client_hijack[0].title})",
+                "Combined impact: authorization codes or tokens may be exfiltrated to an attacker-controlled origin.",
+            ],
+            "finding_ids": [f.id for f in (oauth_hits[:2] + client_hijack[:2])],
+            "verification_priority": "P0",
+        })
+
+    # Chain 7: SSRF / Cache Poisoning + Cloud / Internal Surface
+    ssrf_cache_hits = has_cat("ssrf_surface", "cache_poisoning", "http_desync")
+    if ssrf_cache_hits and (cloud_iac_hits or admin_assets):
+        pivot_label = cloud_iac_hits[0].title if cloud_iac_hits else admin_assets[0].display_value
+        chains.append({
+            "id": "chain-ssrf-cache-internal-pivot",
+            "title": "SSRF / Cache-Poisoning Surface → Internal or Cloud Metadata Pivot",
+            "severity": "critical",
+            "steps": [
+                f"Edge / Request-Routing Surface ({ssrf_cache_hits[0].title})",
+                f"Cloud/Internal Target Context ({pivot_label})",
+                "Verify egress filtering, IMDSv2 enforcement, and cache-key isolation.",
+            ],
+            "finding_ids": [f.id for f in (ssrf_cache_hits[:2] + cloud_iac_hits[:1])],
+            "verification_priority": "P0",
+        })
+
+    # Chain 8: CI/CD Supply-Chain Compromise
+    cicd_hits = has_cat("cicd_misconfiguration")
+    if cicd_hits:
+        supporting_code = has_cat("secret_exposure", "cloud_iam_misconfiguration", "sast_command_injection")
+        chains.append({
+            "id": "chain-cicd-supply-chain",
+            "title": "CI/CD Workflow Supply-Chain Compromise Chain",
+            "severity": "critical" if supporting_code else "high",
+            "steps": [
+                f"CI/CD Pipeline Weakness ({cicd_hits[0].title})",
+                (
+                    f"Amplified by ({supporting_code[0].title})"
+                    if supporting_code
+                    else "Review workflow token scopes, PR trust boundaries, and action SHA pinning."
+                ),
+                "Combined impact: untrusted contributions or compromised actions can tamper with build artifacts or steal CI secrets.",
+            ],
+            "finding_ids": [f.id for f in (cicd_hits[:2] + supporting_code[:2])],
+            "verification_priority": "P0" if supporting_code else "P1",
+        })
+
+    # Category coverage summary
+    category_counts: Dict[str, int] = {
+        cat: len(items) for cat, items in sorted(by_category.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    }
+
     # Deterministic Posture Score (100 = clean recorded posture, deducts for real recorded issues)
     sev_weights = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 1, "unrated": 2}
     penalty = sum(sev_weights.get(f.severity.value, 2) for f in findings if f.status.value not in {"false_positive", "fixed"})
@@ -113,10 +190,12 @@ def synthesize_attack_chains(
         "posture_score": posture_score,
         "chain_count": len(chains),
         "chains": chains,
+        "category_breakdown": category_counts,
         "summary": {
             "critical_chains": sum(1 for c in chains if c["severity"] == "critical"),
             "high_chains": sum(1 for c in chains if c["severity"] == "high"),
             "active_findings": sum(1 for f in findings if f.status.value not in {"false_positive", "fixed"}),
+            "distinct_categories": len(category_counts),
             "kev_alerts": len(kev_hits),
         },
         "notice": "Attack chains are deterministic correlations of recorded workspace candidates; confirm each link manually.",

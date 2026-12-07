@@ -25,6 +25,7 @@ from urllib.parse import urljoin, urlsplit
 from nextrace.analysis.csp_dom_auditor import audit_csp_policy
 from nextrace.analysis.js_analyzer import analyze_js_bundles
 from nextrace.analysis.tech_fingerprint import fingerprint_from_har
+from nextrace.analysis.web_surface_auditor import audit_http_cache_and_headers
 from nextrace.domain.enums import AssetType, Confidence, EvidenceType, FindingStatus, ScopeStatus, Severity
 from nextrace.domain.models import Asset, AssetObservation, Finding
 from nextrace.http.client import HardenedHttpClient, ScopeDenialError
@@ -210,6 +211,21 @@ class LiveSecurityAuditor:
                             csp_issue["detail"],
                             header_dump,
                         ))
+
+            # Passive Cache-Deception / Desync Header Analysis on live response
+            for surf_hit in audit_http_cache_and_headers(
+                raw_url,
+                {"origin": _BENIGN_CORS_ORIGIN},
+                headers_lower,
+                resp.status_code,
+            ):
+                created_findings.append(self._record_candidate(
+                    program_id, root_asset.id,
+                    f"{surf_hit['title']} ({decision.canonical_host})",
+                    surf_hit["category"], surf_hit["severity"],
+                    f"[{surf_hit['cwe']}] {surf_hit['impact']}",
+                    header_dump,
+                ))
 
             # Set-Cookie flags
             set_cookie = headers_lower.get("set-cookie", "")

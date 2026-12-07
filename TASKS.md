@@ -189,3 +189,10 @@
 - [x] CLI command smoke passed for scoped candidates, local wordlist, denied out-of-scope, and rejected remote file URLs; the isolated CLI import used a minimal config stub because PyYAML is absent. Standard CLI/module import is therefore not environment-verified.
 - [x] Request-size review: IPC max message is 10 MiB; selected-file wordlist handler limits to 20 files and 512 KiB inline content; local generator enforces file/word bounds.
 - [x] Final `git diff --check` and desktop production build passed; feature work is being committed and pushed to `main` as this delivery step.
+
+## Stage 15 — Cloud IAM/Terraform, CI/CD Supply-Chain, Web Surface (SSRF/Redirect/Cache/Desync) & Expanded Attack Chains
+- [x] Added offline Cloud IAM / Storage Policy / Terraform Misconfiguration Auditor (`engine/nextrace/analysis/cloud_iam_auditor.py`) + IPC `analysis.cloud_iam_audit`.
+- [x] Added offline CI/CD Workflow & Supply-Chain Auditor (`engine/nextrace/analysis/cicd_auditor.py`) for GitHub Actions Pwn Requests, expression injection, unpinned actions, `write-all` tokens, and `package.json` hooks + IPC `analysis.cicd_audit`.
+- [x] Added passive Web Surface Auditor (`engine/nextrace/analysis/web_surface_auditor.py`) for SSRF sinks, Open Redirects, Web Cache Poisoning/Deception, Host-Header reset surfaces, and CL+TE HTTP Desync ambiguity + IPC `analysis.web_surface_audit` + automatic live response header integration in `LiveSecurityAuditor`.
+- [x] Expanded `synthesize_attack_chains` (`engine/nextrace/analysis/correlation_engine.py`) to 8 multi-step attack chains with category breakdown.
+- [x] Integrated interactive UI audit panels into `apps/desktop/src/pages/TrafficPage.tsx` and added `engine/tests/test_stage15_cloud_cicd_web_surface.py`.

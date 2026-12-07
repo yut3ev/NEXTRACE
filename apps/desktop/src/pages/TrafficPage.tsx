@@ -102,6 +102,13 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
   const iacRef = useRef<HTMLInputElement>(null);
   const [iacResult, setIacResult] = useState<{ files_analyzed: number; issue_count: number; critical_high_count: number; issues: Array<{ severity: string; title: string; detail: string }> } | null>(null);
   const [oauthAudit, setOauthAudit] = useState<{ entries_audited: number; issue_count: number; issues: Array<{ severity: string; title: string; url: string }> } | null>(null);
+
+  // Stage 15: Web Surface (SSRF/Redirect/Cache/Desync), Cloud IAM/Terraform & CI/CD Auditors
+  const [webSurfaceAudit, setWebSurfaceAudit] = useState<{ entries_analyzed: number; finding_count: number; findings: Array<{ rule_id: string; cwe: string; severity: string; title: string; url: string }> } | null>(null);
+  const cloudIamRef = useRef<HTMLInputElement>(null);
+  const [cloudIamResult, setCloudIamResult] = useState<{ filename: string; finding_count: number; findings: Array<{ rule_id: string; cwe: string; severity: string; title: string }> } | null>(null);
+  const cicdRef = useRef<HTMLInputElement>(null);
+  const [cicdResult, setCicdResult] = useState<{ filename: string; finding_count: number; findings: Array<{ rule_id: string; cwe: string; severity: string; title: string }> } | null>(null);
   const active = useMemo(() => rows.find((x) => x.id === selected) || rows[0], [rows, selected]);
   const spec = documents.find((file) => file.kind === "openapi")?.document;
   const har = documents.find((file) => file.kind === "har")?.document;
@@ -334,6 +341,59 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
     }
   };
 
+  const runWebSurfaceAudit = async (createCandidates = false) => {
+    const harDoc = documents.find((d) => d.kind === "har");
+    if (!harDoc) return;
+    setError("");
+    try {
+      const res = await ipc.sendCommand<NonNullable<typeof webSurfaceAudit>>("analysis.web_surface_audit", {
+        program_id: program?.id,
+        content: harDoc.rawText,
+        create_candidates: createCandidates,
+      });
+      setWebSurfaceAudit(res);
+      if (createCandidates) onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Web surface audit failed.");
+    }
+  };
+
+  const runCloudIamFile = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setError("");
+    try {
+      const res = await ipc.sendCommand<NonNullable<typeof cloudIamResult>>("analysis.cloud_iam_audit", {
+        program_id: program?.id,
+        filename: file.name,
+        content: await file.text(),
+        create_candidates: Boolean(program?.id),
+      });
+      setCloudIamResult(res);
+      onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Cloud IAM / Terraform audit failed.");
+    }
+  };
+
+  const runCicdFile = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setError("");
+    try {
+      const res = await ipc.sendCommand<NonNullable<typeof cicdResult>>("analysis.cicd_audit", {
+        program_id: program?.id,
+        filename: file.name,
+        content: await file.text(),
+        create_candidates: Boolean(program?.id),
+      });
+      setCicdResult(res);
+      onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "CI/CD supply-chain audit failed.");
+    }
+  };
+
   return <div className="page-body">
     <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem", gap: "1rem" }}>
       <div><h2 style={{ fontSize: "1.4rem", fontWeight: 700 }}>Traffic &amp; API Explorer</h2><p style={{ color: "var(--text-secondary)", fontSize: ".85rem" }}>Inspect imported HAR/OpenAPI data{program ? " for " + program.name : ""}. No live requests are sent.</p></div>
@@ -357,6 +417,9 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
                 </button>
                 <button className="btn btn-secondary" onClick={() => void runOauthLogicAudit(false)}>
                   <ShieldAlert size={15} /> OAuth &amp; Logic Audit
+                </button>
+                <button className="btn btn-secondary" onClick={() => void runWebSurfaceAudit(false)}>
+                  <ShieldAlert size={15} /> SSRF / Cache / Redirect Audit
                 </button>
                 <button className="btn btn-secondary" onClick={() => void runTechFingerprint()}>
                   <Cpu size={15} /> Tech Fingerprint
@@ -442,6 +505,26 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
           {oauthAudit.issues.slice(0, 20).map((item, idx) => (
             <div key={idx} style={{ fontSize: ".8rem", borderLeft: "3px solid var(--error)", paddingLeft: ".6rem" }}>
               <span className={`badge badge-${item.severity}`}>{item.severity}</span> <strong>{item.title}</strong> — <code>{item.url}</code>
+            </div>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {webSurfaceAudit && (
+      <section className="card" style={{ marginTop: "1.25rem" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <strong>SSRF, Open Redirect, Cache Poisoning &amp; Desync Audit ({webSurfaceAudit.finding_count} findings)</strong>
+          {program && webSurfaceAudit.finding_count > 0 && (
+            <button className="btn btn-secondary" style={{ fontSize: ".78rem" }} onClick={() => void runWebSurfaceAudit(true)}>
+              Save as Candidate Findings
+            </button>
+          )}
+        </div>
+        <div style={{ display: "grid", gap: ".4rem" }}>
+          {webSurfaceAudit.findings.slice(0, 20).map((item, idx) => (
+            <div key={idx} style={{ fontSize: ".8rem", borderLeft: "3px solid var(--error)", paddingLeft: ".6rem" }}>
+              <span className={`badge badge-${item.severity}`}>{item.severity}</span> <span className="badge badge-unrated">{item.cwe}</span> <strong>{item.title}</strong> — <code>{item.url}</code>
             </div>
           ))}
         </div>
@@ -589,6 +672,54 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
             {iacResult.issues.slice(0, 8).map((item, idx) => (
               <div key={idx} style={{ borderLeft: "3px solid var(--warning)", paddingLeft: ".5rem" }}>
                 <span className={`badge badge-${item.severity}`}>{item.severity}</span> <strong>{item.title}</strong>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div style={{ display: "flex", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <ShieldAlert size={17} color="var(--error)" />
+          <h3 style={{ fontSize: ".98rem", fontWeight: 600 }}>Cloud IAM &amp; Terraform Auditor</h3>
+        </div>
+        <p style={{ fontSize: ".8rem", color: "var(--text-secondary)", marginBottom: ".6rem" }}>
+          Audits AWS IAM policy JSON, S3/GCS policies, and Terraform <code>.tf</code> files offline for wildcard admin, privilege escalation, public buckets, IMDSv1, and exposed DB ports.
+        </p>
+        <input ref={cloudIamRef} type="file" accept=".json,.tf,.hcl" hidden onChange={(e) => { void runCloudIamFile(e.target.files); e.currentTarget.value = ""; }} />
+        <button className="btn btn-secondary" onClick={() => cloudIamRef.current?.click()}>
+          <FileUp size={14} /> Audit IAM JSON / Terraform
+        </button>
+        {cloudIamResult && (
+          <div style={{ marginTop: ".65rem", fontSize: ".78rem", display: "grid", gap: ".35rem" }}>
+            <div><strong>{cloudIamResult.finding_count} finding(s)</strong> in <code>{cloudIamResult.filename}</code></div>
+            {cloudIamResult.findings.slice(0, 8).map((item, idx) => (
+              <div key={idx} style={{ borderLeft: "3px solid var(--error)", paddingLeft: ".5rem" }}>
+                <span className={`badge badge-${item.severity}`}>{item.severity}</span> <span className="badge badge-unrated">{item.cwe}</span> <strong>{item.title}</strong>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div style={{ display: "flex", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <FileCode2 size={17} color="var(--accent)" />
+          <h3 style={{ fontSize: ".98rem", fontWeight: 600 }}>CI/CD &amp; Supply-Chain Auditor</h3>
+        </div>
+        <p style={{ fontSize: ".8rem", color: "var(--text-secondary)", marginBottom: ".6rem" }}>
+          Audits GitHub Actions workflows, GitLab CI YAML, and <code>package.json</code> offline for Pwn Requests, expression injection, unpinned actions, <code>write-all</code> tokens, and install hooks.
+        </p>
+        <input ref={cicdRef} type="file" accept=".yml,.yaml,.json" hidden onChange={(e) => { void runCicdFile(e.target.files); e.currentTarget.value = ""; }} />
+        <button className="btn btn-secondary" onClick={() => cicdRef.current?.click()}>
+          <FileUp size={14} /> Audit Workflow / package.json
+        </button>
+        {cicdResult && (
+          <div style={{ marginTop: ".65rem", fontSize: ".78rem", display: "grid", gap: ".35rem" }}>
+            <div><strong>{cicdResult.finding_count} finding(s)</strong> in <code>{cicdResult.filename}</code></div>
+            {cicdResult.findings.slice(0, 8).map((item, idx) => (
+              <div key={idx} style={{ borderLeft: "3px solid var(--accent)", paddingLeft: ".5rem" }}>
+                <span className={`badge badge-${item.severity}`}>{item.severity}</span> <span className="badge badge-unrated">{item.cwe}</span> <strong>{item.title}</strong>
               </div>
             ))}
           </div>
