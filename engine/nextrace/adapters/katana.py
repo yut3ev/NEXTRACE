@@ -7,7 +7,7 @@ from urllib.parse import urljoin, urlsplit
 from nextrace.adapters.base import ToolAdapter
 
 
-_URL_PATTERN = re.compile(r"""["']((?:https?://[^"'\\s<>]+|/[^"'\\s<>]+))["']""", re.IGNORECASE)
+_URL_PATTERN = re.compile(r"""["']((?:https?://[^"'\s<>]+|/[^"'\s<>]+))["']""", re.IGNORECASE)
 _API_HINT = re.compile(r"(?:/api(?:/|$)|/graphql(?:/|$)|/v[0-9]+(?:/|$)|/rest(?:/|$))", re.IGNORECASE)
 
 
