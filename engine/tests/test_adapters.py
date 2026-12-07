@@ -249,3 +249,49 @@ def test_katana_extracts_bounded_js_and_api_references_offline():
     assert by_value["https://outside.invalid/ignore"]["asset_type"] == "url"
     assert all(item["evidence_type"] == "offline_response_reference"
                for value, item in by_value.items() if value != "https://app.example.com/")
+
+
+def test_katana_extracts_static_routes_from_captured_js_bundle_only():
+    adapter = KatanaAdapter(custom_path="/fake/path/katana")
+    stdout = '''
+    {"url":"https://app.example.com/assets/app.js","status_code":200,
+     "response":{"headers":{"content-type":"application/javascript"},
+     "body":"const users = '/api/v3/users'; fetch('/account/profile'); axios.get('https://api.example.com/v1/items'); const label='not a route'; //# sourceMappingURL=app.js.map"}}
+    '''
+    parsed = adapter.parse_output(stdout, "")
+    by_value = {item["value"]: item for item in parsed}
+    assert "https://app.example.com/api/v3/users" in by_value
+    assert "https://app.example.com/account/profile" in by_value
+    assert "https://api.example.com/v1/items" in by_value
+    assert "https://app.example.com/not%20a%20route" not in by_value
+    extracted = [item for item in parsed if item.get("source") == "katana_response_parse"]
+    assert extracted
+    assert all(item.get("source_map_reference") == "app.js.map" for item in extracted)
+
+
+def test_katana_js_extractor_rejects_unsafe_schemes_and_protocol_relative_hosts():
+    from nextrace.adapters.katana import _extract_js_bundle_references
+
+    body = """
+    fetch('/api/users');
+    fetch('//attacker.invalid/steal');
+    fetch('javascript:alert(1)');
+    fetch('data:text/plain,hello');
+    const ignored = 'ordinary text';
+    """
+    parsed = _extract_js_bundle_references(body, "https://app.example.com/assets/app.js")
+    values = {item["value"] for item in parsed}
+    assert values == {"https://app.example.com/api/users"}
+    assert _extract_js_bundle_references(body, "javascript:alert(1)") == []
+
+
+def test_katana_js_extractor_enforces_output_limit_and_body_bound():
+    from nextrace.adapters.katana import _extract_js_bundle_references
+
+    body = ";".join("fetch('/api/item%d')" % index for index in range(20))
+    parsed = _extract_js_bundle_references(body, "https://app.example.com/app.js", limit=5)
+    assert len(parsed) == 5
+    oversized = "x" * 1_000_001 + " fetch('/api/late')"
+    assert _extract_js_bundle_references(
+        oversized, "https://app.example.com/app.js"
+    ) == []
