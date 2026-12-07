@@ -21,9 +21,15 @@ A tool appearing in the manifest or registry is not proof that its operation can
 
 ## Confirmed blockers and risks
 
+### P0 — Windows egress backend previously reported a false-positive enforcement state (patched on this branch)
+
+- The repository contained a `WindowsFirewallEgressBackend` whose `verify()` returned success after checking only that the process was elevated and `netsh.exe` existed. Its `wrap_argv()` returned the original child argv unchanged: it installed no firewall rule, no per-process filter, and no address allowlist.
+- This meant an active job could be authorized while its child process was not actually constrained. That is a security boundary failure, not merely a missing feature.
+- This branch changes the Windows backend to fail closed unconditionally until process-bound WFP/Firewall enforcement is implemented and verified. The wrapper now refuses launch, and regression tests cover both direct invocation and policy evaluation.
+
 ### P0 — Execution is not portable across Windows and Linux yet
 
-- `docs/SECURITY_BOUNDARIES.md` explicitly states that the production egress backend is Linux-only and opt-in; Windows has no production backend and remains fail-closed.
+- `docs/SECURITY_BOUNDARIES.md` explicitly states that the production egress backend is Linux-only and opt-in; Windows has no production backend and must remain fail-closed.
 - Therefore, active HTTP/DNS/crawler/scanner adapters can be visible and installed but still cannot run through the orchestrator on Windows, and Linux requires external systemd provisioning.
 - The December 2026 verification record reports all six tools missing in the audit environment and active execution blocked. The test suites were fixture/local tests, not live scanner trials.
 
