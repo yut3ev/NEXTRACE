@@ -305,6 +305,55 @@ export interface EgressStatus {
   supported_backends: string[];
 }
 
+export interface PipelineStageResult {
+  stage: number;
+  name: string;
+  status: "completed" | "skipped" | "blocked" | string;
+  detail: string;
+}
+
+export interface PipelineIntelligenceSummary {
+  program_id: string;
+  program_name: string;
+  counts: {
+    total_assets: number;
+    in_scope_assets: number;
+    technologies: number;
+    findings: number;
+    verified_findings: number;
+    cve_hypotheses: number;
+    cisa_kev_alerts: number;
+    planned_tests: number;
+  };
+  prioritized_targets: Array<{
+    asset_id: string;
+    asset_type: string;
+    value: string;
+    priority_score: number;
+    reasons: string[];
+    recommended_actions: string[];
+  }>;
+  cve_hypotheses: CVEMatchResult["hypotheses"];
+  smart_test_matrix: Array<{
+    asset_id: string;
+    asset_value: string;
+    test_id: string;
+    title: string;
+    stage: string;
+    tool_id: string;
+    priority: number;
+  }>;
+  graph_summary: { total_nodes: number; total_edges: number; by_kind: Record<string, number> };
+}
+
+export interface SmartPipelineRunResult {
+  job_id: string;
+  status: string;
+  target: string;
+  stages: PipelineStageResult[];
+  intelligence: PipelineIntelligenceSummary;
+}
+
 export interface ToolStatus {
   id: string;
   title: string;
@@ -508,6 +557,18 @@ class IPCClient {
 
     if (command === "graph.surface") {
       return { program_id: payload.program_id || "", nodes: [], edges: [], summary: { total_nodes: 0, total_edges: 0, by_kind: {} } } as unknown as T;
+    }
+
+    if (command === "pipeline.summary") {
+      return {
+        program_id: payload.program_id || "",
+        program_name: "Browser Preview",
+        counts: { total_assets: 0, in_scope_assets: 0, technologies: 0, findings: 0, verified_findings: 0, cve_hypotheses: 0, cisa_kev_alerts: 0, planned_tests: 0 },
+        prioritized_targets: [],
+        cve_hypotheses: [],
+        smart_test_matrix: [],
+        graph_summary: { total_nodes: 0, total_edges: 0, by_kind: {} },
+      } as unknown as T;
     }
 
     throw new Error(`Command "${command}" is unavailable in browser preview. Run Local Full Mode or the Tauri desktop app to use the engine.`);

@@ -2,6 +2,12 @@
 
 > The coding agent must update this file based on actual repository state and test outcomes. Do not mark tasks DONE without evidence.
 
+## Stage 11 — Smart 5-Stage Assessment Pipeline & Command Center Dashboard Integration (2026-12-07)
+- [x] Implement `SmartAssessmentPipeline` (`engine/nextrace/jobs/smart_pipeline.py`) orchestrating Scope Lock → Passive OSINT & Subfinder → Approval-Gated Active Probing (`dnsx`/`httpx`/`katana`) → Context-Aware High-Value Endpoint & CVE/KEV Analysis → Deterministic Priority Scoring & Surface Graph Correlation.
+- [x] Wire `pipeline.run` and `pipeline.summary` into `CommandDispatcher` (`engine/nextrace/ipc/dispatcher.py`) with strict `ScopeGuard`, explicit `active_approved` gate, and `JobEvent` timeline persistence.
+- [x] Integrate the Smart Assessment Pipeline launcher, live 5-stage progress cards, CVE/KEV metric card, and High-Value Prioritized Targets feed directly into the Command Center Dashboard (`apps/desktop/src/pages/OverviewPage.tsx`).
+- [x] Add `engine/tests/test_smart_pipeline.py` and verify: Engine Ruff passed; Engine Pytest `158 passed, 2 skipped`; Desktop `npx tsc --noEmit` & `npm run build` passed.
+
 ## Stage 10 — Multi-Source OSINT, Offline Analyzers, Replay Lab, Surface Graph, Importers, CVE/KEV & Egress (2026-12-07)
 - [x] #1 Passive OSINT Aggregator (`engine/nextrace/osint/providers.py`): 9 passive providers (free: `crtsh`, `wayback`, `otx`, `hackertarget`; BYOK via `SecretStore`: `shodan`, `censys`, `securitytrails`, search-only `urlscan`, `virustotal`), all behind `ScopeGuard` with `AssetObservation(source_type="osint")`.
 - [x] #2 Offline JS & Source-Map Analyzer (`engine/nextrace/analysis/js_analyzer.py`): extracts hidden API routes, GraphQL ops, WebSocket URLs, `.map` references, internal hosts, and redacted secret candidates offline.

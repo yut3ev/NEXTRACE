@@ -36,6 +36,7 @@ from nextrace.http.openapi_importer import MAX_OPENAPI_INLINE_BYTES, OpenAPIImpo
 from nextrace.http.replay_lab import ScopedReplayLab
 from nextrace.ipc.protocol import IPCError, IPCRequest, IPCResponse
 from nextrace.jobs.orchestrator import JobOrchestrator
+from nextrace.jobs.smart_pipeline import SmartAssessmentPipeline, score_and_prioritize_program
 from nextrace.osint.providers import OSINTAggregator
 from nextrace.planning.test_planner import TestPlanner, planned_test_to_dict
 from nextrace.reporting.generator import ReportGenerator
@@ -130,6 +131,8 @@ class CommandDispatcher:
             "graph.surface": self._cmd_graph_surface,
             "intel.match_cves": self._cmd_intel_match_cves,
             "egress.status": self._cmd_egress_status,
+            "pipeline.run": self._cmd_pipeline_run,
+            "pipeline.summary": self._cmd_pipeline_summary,
             "planner.plan": self._cmd_planner_plan,
             "jobs.list": self._cmd_jobs_list,
             "jobs.preflight": self._cmd_jobs_preflight,
@@ -1463,3 +1466,60 @@ class CommandDispatcher:
 
     def _cmd_egress_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return NetworkEgressPolicy().status_summary()
+
+    def _cmd_pipeline_run(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        target = payload.get("target")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        program = self.program_repo.get(program_id)
+        if program is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if not isinstance(target, str) or not target.strip() or len(target.strip()) > 253:
+            raise IPCError("INVALID_ARGUMENTS", "A valid in-scope target domain or host is required")
+        providers = payload.get("osint_providers")
+        if providers is not None and (not isinstance(providers, list) or any(not isinstance(p, str) for p in providers)):
+            raise IPCError("INVALID_ARGUMENTS", "osint_providers must be an array of provider IDs")
+        store = self._get_secret_store() if (self._secret_store is not None or self.database is not None) else None
+        ev_repo = self._get_evidence_repo() if (self.database is not None or self.evidence_repo is not None) else None
+        pipeline = SmartAssessmentPipeline(
+            scope_repo=self.scope_repo,
+            asset_repo=self.asset_repo,
+            job_repo=self.job_repo,
+            finding_repo=self.finding_repo,
+            evidence_repo=ev_repo,
+            secret_store=store,
+            event_sink=self.event_sink,
+        )
+        try:
+            result = pipeline.run(
+                program,
+                target.strip(),
+                osint_providers=providers,
+                include_active=bool(payload.get("include_active", False)),
+                active_approved=bool(payload.get("active_approved", False)),
+                run_subfinder=bool(payload.get("run_subfinder", True)),
+            )
+        except PermissionError as err:
+            raise IPCError("SCOPE_DENIED", str(err)) from err
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+        self._safe_audit(
+            AuditEventType.JOB_COMPLETED,
+            "job",
+            result["job_id"],
+            f"Completed Smart Assessment Pipeline on '{result['target']}' ({result['intelligence']['counts']['in_scope_assets']} in-scope assets)",
+        )
+        return result
+
+    def _cmd_pipeline_summary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        program = self.program_repo.get(program_id)
+        if program is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        assets = self.asset_repo.list_by_program(program_id)
+        findings = self.finding_repo.list_by_program(program_id)
+        evidence_items = self._get_evidence_repo().list_by_program(program_id) if (self.database is not None or self.evidence_repo is not None) else []
+        return score_and_prioritize_program(program, assets, findings, evidence_items)

@@ -149,6 +149,7 @@ export const App: React.FC = () => {
             findings={findings}
             jobs={jobs}
             onNavigate={setCurrentTab}
+            onRefreshData={() => selectedProgramId && loadProgramData(selectedProgramId)}
           />
         )}
         {currentTab === "programs" && (
