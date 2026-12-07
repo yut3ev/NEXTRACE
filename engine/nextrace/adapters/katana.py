@@ -15,6 +15,10 @@ _JS_REQUEST_PATTERN = re.compile(
     r"""(?:fetch|axios\.(?:get|post|put|patch|delete)|\.open)\s*\(\s*["']([^"']{1,4096})["']""",
     re.IGNORECASE,
 )
+_JS_XHR_OPEN_PATTERN = re.compile(
+    r"""\.open\s*\(\s*["'][A-Z]+["']\s*,\s*["']([^"']{1,4096})["']""",
+    re.IGNORECASE,
+)
 _JS_ROUTE_ASSIGNMENT_PATTERN = re.compile(
     r"""(?:url|uri|endpoint|apiUrl|baseURL|route)\s*[:=]\s*["']([^"']{1,4096})["']""",
     re.IGNORECASE,
@@ -62,6 +66,7 @@ def _extract_js_bundle_references(
 
     candidates = []
     candidates.extend(match.group(1) for match in _JS_REQUEST_PATTERN.finditer(bounded_body))
+    candidates.extend(match.group(1) for match in _JS_XHR_OPEN_PATTERN.finditer(bounded_body))
     candidates.extend(match.group(1) for match in _JS_ROUTE_ASSIGNMENT_PATTERN.finditer(bounded_body))
     # Also accept explicit URL/path literals and API-like paths, not arbitrary JS strings.
     for match in _JS_STRING_PATTERN.finditer(bounded_body):
