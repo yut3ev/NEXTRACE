@@ -10,13 +10,13 @@ from nextrace.adapters.base import ToolAdapter
 _URL_PATTERN = re.compile(r"""["']((?:https?://[^"'\s<>]+|/[^"'\s<>]+))["']""", re.IGNORECASE)
 _API_HINT = re.compile(r"(?:/api(?:/|$)|/graphql(?:/|$)|/v[0-9]+(?:/|$)|/rest(?:/|$))", re.IGNORECASE)
 
-_JS_STRING_PATTERN = re.compile(r"""(["'])([^"'\\r\\n]{1,4096})\\1""")
+_JS_STRING_PATTERN = re.compile(r"""(["'])([^"'\r\n]{1,4096})\1""")
 _JS_REQUEST_PATTERN = re.compile(
-    r"""(?:fetch|axios\\.(?:get|post|put|patch|delete)|\\.open)\\s*\\(\\s*["']([^"']{1,4096})["']""",
+    r"""(?:fetch|axios\.(?:get|post|put|patch|delete)|\.open)\s*\(\s*["']([^"']{1,4096})["']""",
     re.IGNORECASE,
 )
 _JS_ROUTE_ASSIGNMENT_PATTERN = re.compile(
-    r"""(?:url|uri|endpoint|apiUrl|baseURL|route)\\s*[:=]\\s*["']([^"']{1,4096})["']""",
+    r"""(?:url|uri|endpoint|apiUrl|baseURL|route)\s*[:=]\s*["']([^"']{1,4096})["']""",
     re.IGNORECASE,
 )
 _SOURCE_MAP_PATTERN = re.compile(r"sourceMappingURL\\s*=\\s*([^\\s*]+)", re.IGNORECASE)
