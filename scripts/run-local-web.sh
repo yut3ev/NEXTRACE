@@ -13,5 +13,10 @@ if [ "${NEXTRACE_SKIP_BUILD:-0}" != "1" ]; then
   (cd "$ROOT_DIR/apps/desktop" && npm run build)
 fi
 
+PYTHON_BIN="$ROOT_DIR/engine/.venv/bin/python"
+if [ ! -x "$PYTHON_BIN" ]; then
+  PYTHON_BIN="python3"
+fi
+
 export PYTHONPATH="$ROOT_DIR/engine${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m nextrace.cli --web --web-root "$ROOT_DIR/apps/desktop/dist" --port "$PORT"
+exec "$PYTHON_BIN" -m nextrace.cli --web --web-root "$ROOT_DIR/apps/desktop/dist" --port "$PORT"

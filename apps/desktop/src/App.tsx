@@ -173,7 +173,10 @@ export const App: React.FC = () => {
           />
         )}
         {currentTab === "traffic" && (
-          <TrafficPage program={activeProgram} />
+          <TrafficPage
+            program={activeProgram}
+            onRefreshData={() => selectedProgramId && loadProgramData(selectedProgramId)}
+          />
         )}
         {currentTab === "planner" && (
           <TestPlannerPage program={activeProgram} />
@@ -200,7 +203,7 @@ export const App: React.FC = () => {
           <ToolchainPage />
         )}
         {currentTab === "settings" && (
-          <SettingsPage />
+          <SettingsPage program={activeProgram} />
         )}
         <JobTray jobs={jobs} />
       </div>

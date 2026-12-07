@@ -299,7 +299,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ program, jobs, onRefreshJobs
               {jobs.length === 0 ? (
                 <tr>
                   <td colSpan={5} style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-muted)" }}>
-                    No jobs are recorded yet. Run a Scope Preflight above; scanner execution is not enabled.
+                    No jobs are recorded yet. Run a Scope Preflight or configure an allowed Recon Stage above.
                   </td>
                 </tr>
               ) : (

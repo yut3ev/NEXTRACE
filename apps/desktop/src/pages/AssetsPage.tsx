@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Asset, AssetObservation, Program, ipc } from "../services/ipc";
+import { GitCompare } from "lucide-react";
+import { Asset, AssetDiffResult, AssetObservation, Program, ipc } from "../services/ipc";
 
 interface AssetsPageProps {
   program?: Program;
@@ -15,10 +16,29 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({ program, assets, searchQ
   const [observationsLoading, setObservationsLoading] = useState(false);
   const [observationsError, setObservationsError] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  const [diffResult, setDiffResult] = useState<AssetDiffResult | null>(null);
+  const [diffBusy, setDiffBusy] = useState(false);
+  const [diffError, setDiffError] = useState("");
 
   useEffect(() => {
     setSelectedAsset(null);
+    setDiffResult(null);
+    setDiffError("");
   }, [program?.id]);
+
+  const runAssetDiff = async () => {
+    if (!program?.id || diffBusy) return;
+    setDiffBusy(true);
+    setDiffError("");
+    try {
+      const result = await ipc.sendCommand<AssetDiffResult>("assets.diff", { program_id: program.id });
+      setDiffResult(result);
+    } catch (err) {
+      setDiffError(err instanceof Error ? err.message : "Unable to calculate asset diff.");
+    } finally {
+      setDiffBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!selectedAsset || !program?.id) {
@@ -65,7 +85,15 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({ program, assets, searchQ
             Discovered subdomains, web endpoints, API routes, and network services.
           </p>
         </div>
-        <div style={{ display: "flex", gap: "0.5rem" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
+          <button
+            className="btn btn-secondary"
+            onClick={() => void runAssetDiff()}
+            disabled={!program || diffBusy}
+            style={{ fontSize: "0.8rem" }}
+          >
+            <GitCompare size={14} /> {diffBusy ? "Computing diff…" : "Asset Diff"}
+          </button>
           <select
             className="form-input"
             value={filterScope}
@@ -90,6 +118,28 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({ program, assets, searchQ
         </div>
       </div>
 
+      {diffError && <div className="notice notice-warning" role="alert" style={{ marginBottom: "1rem" }}>{diffError}</div>}
+      {diffResult && (
+        <div className="card" style={{ marginBottom: "1.25rem" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
+            <h3 style={{ fontSize: "0.95rem", fontWeight: 600 }}>Asset Change Summary</h3>
+            <button
+              onClick={() => setDiffResult(null)}
+              aria-label="Close asset diff"
+              style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer" }}
+            >
+              ✕
+            </button>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.6rem", marginBottom: "0.5rem" }}>
+            <span className="badge badge-in-scope">{diffResult.summary.new_count} newly seen</span>
+            <span className="badge badge-unrated">{diffResult.summary.retained_count} recurring</span>
+            <span className="badge badge-medium">{diffResult.summary.missing_count} unobserved</span>
+          </div>
+          <p style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>{diffResult.summary.measurement_quality_note}</p>
+        </div>
+      )}
+
       <div style={{ display: "grid", gridTemplateColumns: selectedAsset ? "1fr 340px" : "1fr", gap: "1.5rem" }}>
         <div className="table-container">
           <table className="data-table">
@@ -106,7 +156,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({ program, assets, searchQ
               {filtered.length === 0 ? (
                 <tr>
                   <td colSpan={5} style={{ textAlign: "center", padding: "2.5rem", color: "var(--text-muted)" }}>
-                    {searchQuery.trim() ? `No assets match "${searchQuery.trim()}". Clear the search to view all recorded assets.` : "No assets are recorded. HAR/OpenAPI imports are local-only and do not populate the asset database. Recon execution is unavailable in desktop IPC."}
+                    {searchQuery.trim() ? `No assets match "${searchQuery.trim()}". Clear the search to view all recorded assets.` : "No assets are recorded yet. Import a HAR/OpenAPI file and save it to the workspace DB, or run a scoped recon job."}
                   </td>
                 </tr>
               ) : (

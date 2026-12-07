@@ -134,6 +134,76 @@ export interface EvidenceSummary {
   created_at: string;
 }
 
+export interface EvidenceDetail extends EvidenceSummary {
+  content_sha256: string;
+  size_bytes: number;
+  redaction_state: string;
+  content: string;
+}
+
+export interface DuplicateSuggestion {
+  finding_id: string;
+  target_duplicate_id: string;
+  similarity_score: number;
+  reason: string;
+}
+
+export interface GeneratedReport {
+  format: "markdown" | "html" | "json" | "csv" | "sarif";
+  filename: string;
+  mime_type: string;
+  content: string;
+  counts: { assets: number; findings: number; verified: number; evidence: number };
+}
+
+export interface AIStatus {
+  configured: boolean;
+  key_storage: string;
+  model_id: string;
+  offline_mode: boolean;
+}
+
+export interface AIConsentPreview {
+  analysis_type: string;
+  target_summary: string;
+  redacted_evidence_snippets: Array<Record<string, unknown>>;
+  available_evidence_ids: string[];
+  estimated_tokens: number;
+  user_consent_granted: boolean;
+}
+
+export interface AIAnalysisOutput {
+  analysis_type: string;
+  summary: string;
+  facts: Array<{ claim: string; evidence_ids: string[]; confidence: number }>;
+  hypotheses: Array<{ claim: string; supporting_evidence_ids: string[]; confidence: string; verification_needed: string[] }>;
+  suggested_next_steps: Array<{ title: string; purpose: string; active_or_passive: string; requires_user_confirmation: boolean }>;
+  limitations: string[];
+  report_draft?: string | null;
+}
+
+export interface StorageStatus {
+  configured: boolean;
+  db_path?: string;
+  encrypted: boolean;
+  sqlcipher_available: boolean;
+  keyring_available: boolean;
+}
+
+export interface AssetDiffResult {
+  new_assets: Asset[];
+  missing_assets: Asset[];
+  retained_assets: Asset[];
+  summary: {
+    prior_count: number;
+    current_count: number;
+    new_count: number;
+    missing_count: number;
+    retained_count: number;
+    measurement_quality_note: string;
+  };
+}
+
 export interface ToolStatus {
   id: string;
   title: string;
@@ -161,6 +231,10 @@ class IPCClient {
 
   private isLocalWebMode(): boolean {
     return typeof window !== "undefined" && window.location.protocol.startsWith("http") && this.localWebToken() !== "";
+  }
+
+  isEngineConnectedMode(): boolean {
+    return this.isTauriAvailable() || this.isLocalWebMode();
   }
 
   private localWebToken(): string {
@@ -299,7 +373,24 @@ class IPCClient {
       return [] as unknown as T;
     }
 
-    throw new Error(`Command "${command}" is unavailable in browser preview. Run the Tauri desktop application to use the engine.`);
+    if (command === "evidence.list") {
+      const evidence = JSON.parse(localStorage.getItem("nextrace_mock_evidence") || "[]");
+      return evidence.filter((item: any) => item.program_id === payload.program_id) as unknown as T;
+    }
+
+    if (command === "findings.duplicates") {
+      return [] as unknown as T;
+    }
+
+    if (command === "ai.status") {
+      return { configured: false, key_storage: "browser_preview", model_id: "gemini-2.5-flash", offline_mode: true } as unknown as T;
+    }
+
+    if (command === "storage.status") {
+      return { configured: false, encrypted: false, sqlcipher_available: false, keyring_available: false } as unknown as T;
+    }
+
+    throw new Error(`Command "${command}" is unavailable in browser preview. Run Local Full Mode or the Tauri desktop app to use the engine.`);
   }
 }
 

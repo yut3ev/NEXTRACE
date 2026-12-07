@@ -2,6 +2,16 @@
 
 > The coding agent must update this file based on actual repository state and test outcomes. Do not mark tasks DONE without evidence.
 
+## Stage 9 — Cross-platform fixes & full IPC/UI integration (2026-12-07)
+- [x] Fix Windows SHA-256 line-ending integrity bug in `EvidenceRepository.create_text_evidence` (`write_bytes` + LF normalization); `test_scanner_match_is_persisted_as_unverified_candidate` now passes on Windows.
+- [x] Fix 3 root Ruff `I001` import-sorting lint errors across `src/` and `tests/`.
+- [x] Wire orphaned engine capabilities into allowlisted IPC (`engine/nextrace/ipc/dispatcher.py`): `evidence.create`, `evidence.get_content`, `findings.create`, `findings.link_evidence`, `findings.duplicates`, `imports.har`, `imports.openapi`, `assets.diff`, `reports.generate`, `storage.status`, `ai.status`, `ai.configure`, `ai.test_connection`, `ai.preview`, and `ai.analyze`.
+- [x] Upgrade desktop UI pages (`ProgramsPage`, `AssetsPage`, `TrafficPage`, `FindingsPage`, `ReportsPage`, `SettingsPage`, `JobsPage`) to support full scope matcher types (`domain`, `url_prefix`, `ip`, `cidr`, `scheme`, `port`), persistent HAR/OpenAPI database import with provenance, manual finding & redacted evidence creation/inspection, duplicate warnings, Asset Diff summary, authoritative engine ReportGenerator exports, consent-gated BYOK Gemini configuration/preview/analysis, and storage encryption status.
+- [x] Improve `scripts/run-local-web.ps1` and `scripts/run-local-web.sh` to auto-detect `engine/.venv`, add `--data-dir` to CLI subcommands, and align packaging script versions (`0.1.1`).
+- [x] Add comprehensive IPC integration tests in `engine/tests/test_ipc_full_workflow.py`.
+- [x] Verify on Windows (Python 3.13.13, Node v24.16.0): Engine Ruff passed; Root Ruff passed; Engine Pytest `151 passed, 2 skipped`; Desktop `npx tsc --noEmit` & `npm run build` passed; live Local Full Mode HTTP/IPC end-to-end smoke passed.
+- [ ] Remaining open items: Native Tauri Rust build (requires Cargo/Rust toolchain), Windows WFP egress backend for active scanners, and external OSINT provider catalog integrations.
+
 ## Stage 7 — Repository audit and stabilization (2026-12-02)
 - [x] Inspect the working tree, repository structure, current CI workflows, and installed toolchain; dependency installations were kept in project-local environments.
 - [x] Review engine, frontend, security/scope, platform packaging, tests/CI, and product documentation for evidence-backed defects and verification gaps.

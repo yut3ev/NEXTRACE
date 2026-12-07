@@ -21,7 +21,11 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
   // New Rule Form
   const [newPattern, setNewPattern] = useState("");
   const [newRuleType, setNewRuleType] = useState<"include" | "exclude">("include");
+  const [newMatcherType, setNewMatcherType] = useState<"domain" | "url_prefix" | "ip" | "cidr">("domain");
+  const [newScheme, setNewScheme] = useState<string>("");
+  const [newPort, setNewPort] = useState<string>("");
   const [isWildcard, setIsWildcard] = useState(false);
+  const [actionError, setActionError] = useState("");
 
   // Live Scope Checker
   const [testTarget, setTestTarget] = useState("");
@@ -64,43 +68,63 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
 
   const handleCreateProgram = async () => {
     if (!newProgramName.trim()) return;
-    await ipc.sendCommand("programs.create", {
-      name: newProgramName.trim(),
-      policy_url: newPolicyUrl.trim() || undefined,
-    });
-    setNewProgramName("");
-    setNewPolicyUrl("");
-    setShowNewProgramModal(false);
-    onRefreshPrograms();
+    setActionError("");
+    try {
+      await ipc.sendCommand("programs.create", {
+        name: newProgramName.trim(),
+        policy_url: newPolicyUrl.trim() || undefined,
+      });
+      setNewProgramName("");
+      setNewPolicyUrl("");
+      setShowNewProgramModal(false);
+      onRefreshPrograms();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Unable to create program.");
+    }
   };
 
   const handleAddRule = async () => {
     if (!newPattern.trim() || !activeProgramId) return;
+    setActionError("");
     scopeCheckRequest.current += 1;
     setTestDecision(null);
     setTestDecisionProgramId("");
-    await ipc.sendCommand("scope.create_rule", {
-      program_id: activeProgramId,
-      rule_type: newRuleType,
-      matcher_type: "domain",
-      pattern: newPattern.trim(),
-      wildcard: isWildcard,
-    });
-    setNewPattern("");
-    loadRules(activeProgramId);
+    try {
+      await ipc.sendCommand("scope.create_rule", {
+        program_id: activeProgramId,
+        rule_type: newRuleType,
+        matcher_type: newMatcherType,
+        pattern: newPattern.trim(),
+        scheme: newScheme || undefined,
+        port: newPort.trim() ? Number(newPort.trim()) : undefined,
+        wildcard: newMatcherType === "domain" ? isWildcard : false,
+      });
+      setNewPattern("");
+      setNewPort("");
+      loadRules(activeProgramId);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Unable to add scope rule.");
+    }
   };
 
   const handleTestScope = async () => {
     if (!testTarget.trim() || !activeProgramId) return;
+    setActionError("");
     const programId = activeProgramId;
     const requestId = ++scopeCheckRequest.current;
-    const dec = await ipc.sendCommand<ScopeDecision>("scope.evaluate", {
-      program_id: programId,
-      target: testTarget.trim(),
-    });
-    if (requestId !== scopeCheckRequest.current) return;
-    setTestDecision(dec);
-    setTestDecisionProgramId(programId);
+    try {
+      const dec = await ipc.sendCommand<ScopeDecision>("scope.evaluate", {
+        program_id: programId,
+        target: testTarget.trim(),
+      });
+      if (requestId !== scopeCheckRequest.current) return;
+      setTestDecision(dec);
+      setTestDecisionProgramId(programId);
+    } catch (err) {
+      if (requestId === scopeCheckRequest.current) {
+        setActionError(err instanceof Error ? err.message : "Scope evaluation failed.");
+      }
+    }
   };
 
   const activeProgram = programs.find((p) => p.id === activeProgramId);
@@ -122,6 +146,8 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
         </button>
       </div>
 
+      {actionError && <div className="notice notice-error" role="alert" style={{ marginBottom: "1rem" }}>{actionError}</div>}
+
       <div style={{ display: "grid", gridTemplateColumns: "1.5fr 1fr", gap: "1.5rem" }}>
         {/* Scope Rules List */}
         <div>
@@ -134,33 +160,81 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
             <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginBottom: "1rem", alignItems: "center" }}>
               <select
                 className="form-input"
-                style={{ width: "110px" }}
+                style={{ width: "105px" }}
                 value={newRuleType}
-                onChange={(e) => setNewRuleType(e.target.value as any)}
+                aria-label="Rule type"
+                onChange={(e) => setNewRuleType(e.target.value as "include" | "exclude")}
               >
                 <option value="include">Include</option>
                 <option value="exclude">Exclude</option>
               </select>
 
+              <select
+                className="form-input"
+                style={{ width: "120px" }}
+                value={newMatcherType}
+                aria-label="Matcher type"
+                onChange={(e) => setNewMatcherType(e.target.value as "domain" | "url_prefix" | "ip" | "cidr")}
+              >
+                <option value="domain">Domain</option>
+                <option value="url_prefix">URL Prefix</option>
+                <option value="ip">IP</option>
+                <option value="cidr">CIDR</option>
+              </select>
+
               <input
                 type="text"
                 className="form-input"
-                placeholder="domain.com or *.domain.com"
+                placeholder={
+                  newMatcherType === "domain"
+                    ? "domain.com or *.domain.com"
+                    : newMatcherType === "url_prefix"
+                    ? "https://api.domain.com/v1"
+                    : newMatcherType === "ip"
+                    ? "203.0.113.10"
+                    : "203.0.113.0/24"
+                }
                 value={newPattern}
                 onChange={(e) => setNewPattern(e.target.value)}
                 style={{ flex: "1 1 180px", minWidth: "160px" }}
               />
 
-              <label style={{ display: "flex", alignItems: "center", gap: "0.3rem", fontSize: "0.8rem", cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={isWildcard}
-                  onChange={(e) => setIsWildcard(e.target.checked)}
-                />
-                Wildcard
-              </label>
+              <select
+                className="form-input"
+                style={{ width: "92px" }}
+                value={newScheme}
+                aria-label="Scheme constraint"
+                onChange={(e) => setNewScheme(e.target.value)}
+              >
+                <option value="">Any</option>
+                <option value="https">https</option>
+                <option value="http">http</option>
+              </select>
 
-              <button className="btn btn-primary" onClick={handleAddRule}>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                className="form-input"
+                placeholder="Port"
+                aria-label="Optional port"
+                value={newPort}
+                onChange={(e) => setNewPort(e.target.value)}
+                style={{ width: "80px" }}
+              />
+
+              {newMatcherType === "domain" && (
+                <label style={{ display: "flex", alignItems: "center", gap: "0.3rem", fontSize: "0.8rem", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={isWildcard}
+                    onChange={(e) => setIsWildcard(e.target.checked)}
+                  />
+                  Wildcard
+                </label>
+              )}
+
+              <button className="btn btn-primary" onClick={handleAddRule} disabled={!activeProgramId || !newPattern.trim()}>
                 Add Rule
               </button>
             </div>
@@ -171,15 +245,16 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
                 <thead>
                   <tr>
                     <th>Type</th>
+                    <th>Matcher</th>
                     <th>Pattern</th>
-                    <th>Wildcard</th>
+                    <th>Bounds</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {visibleRules.length === 0 ? (
                     <tr>
-                      <td colSpan={4} style={{ textAlign: "center", color: "var(--text-muted)", padding: "1.5rem" }}>
+                      <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: "1.5rem" }}>
                         No scope rules configured yet. Add inclusion rules above.
                       </td>
                     </tr>
@@ -191,8 +266,15 @@ export const ProgramsPage: React.FC<ProgramsPageProps> = ({
                             {r.rule_type}
                           </span>
                         </td>
+                        <td><span className="badge badge-unrated">{r.matcher_type}</span></td>
                         <td style={{ fontFamily: "var(--font-mono)" }}>{r.pattern}</td>
-                        <td>{r.wildcard ? "Yes (*.domain)" : "Exact Match"}</td>
+                        <td style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
+                          {[
+                            r.matcher_type === "domain" ? (r.wildcard ? "*.wildcard" : "exact") : null,
+                            r.scheme ? r.scheme : null,
+                            r.port ? `:${r.port}` : null,
+                          ].filter(Boolean).join(" · ") || "—"}
+                        </td>
                         <td>
                           <button
                             onClick={async () => {

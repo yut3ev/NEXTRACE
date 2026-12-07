@@ -13,7 +13,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SPEC_FILE="${PROJECT_ROOT}/packaging/nextrace.spec"
 DIST_DIR="${PROJECT_ROOT}/dist"
 BUILD_DIR="${PROJECT_ROOT}/build"
-VERSION="0.1.0"
+VERSION="0.1.1"
 
 echo "=== NEXTRACE Linux Packaging Utility v${VERSION} ==="
 echo "Project Root: ${PROJECT_ROOT}"

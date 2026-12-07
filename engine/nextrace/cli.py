@@ -141,6 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--files", nargs="+", required=True, help="Local JS/URL/text input files; network URLs are rejected")
     for sub in subparsers.choices.values():
         sub.add_argument("--db", default=argparse.SUPPRESS, help="Path to a local SQLite database (read-only)")
+        sub.add_argument("--data-dir", default=argparse.SUPPRESS, help="Custom application data directory")
     return parser
 
 

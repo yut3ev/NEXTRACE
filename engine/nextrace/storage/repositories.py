@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional
 
@@ -48,26 +50,57 @@ class EvidenceRepository:
         data["evidence_type"] = EvidenceType(data["evidence_type"])
         return Evidence(**data)
 
-    def create_tool_output(self, program_id: str, job_id: str, tool_name: str, stdout: str, stderr: str) -> Evidence:
-        redactor = RedactionEngine()
-        content = redactor.redact_text(
-            f"[stdout]\n{stdout}\n\n[stderr]\n{stderr}"[:10 * 1024 * 1024]
+    def list_by_program(self, program_id: str, limit: int = 500) -> List[Evidence]:
+        cur = self.db.conn.cursor()
+        cur.execute(
+            "SELECT * FROM evidence WHERE program_id = ? ORDER BY created_at DESC LIMIT ?;",
+            (program_id, max(1, min(limit, 2000))),
         )
-        safe_tool_name = re.sub(r"[^A-Za-z0-9_.:-]", "_", tool_name)[:80] or "tool"
+        items: List[Evidence] = []
+        for row in cur.fetchall():
+            data = dict(row)
+            data["evidence_type"] = EvidenceType(data["evidence_type"])
+            items.append(Evidence(**data))
+        return items
+
+    def read_content(self, evidence_id: str, max_bytes: int = 256 * 1024) -> Optional[str]:
+        item = self.get(evidence_id)
+        if item is None or not item.content_ref:
+            return None
+        path = Path(item.content_ref).resolve()
+        if not path.is_relative_to(self.root.resolve()) or not path.is_file():
+            return None
+        raw = path.read_bytes()[:max_bytes]
+        return raw.decode("utf-8", errors="replace")
+
+    def create_text_evidence(
+        self,
+        program_id: str,
+        evidence_type: EvidenceType,
+        title: str,
+        raw_content: str,
+        source_ref: Optional[str] = None,
+    ) -> Evidence:
+        redactor = RedactionEngine()
+        normalized = raw_content.replace("\r\n", "\n").replace("\r", "\n")[:10 * 1024 * 1024]
+        content = redactor.redact_text(normalized)
+        encoded = content.encode("utf-8")
+        safe_title = redactor.redact_text(title.replace("\r", " ").replace("\n", " ").strip())[:160] or "Evidence item"
         evidence = Evidence(
             program_id=program_id,
-            evidence_type=EvidenceType.TOOL_OUTPUT,
-            title=f"{safe_tool_name} output",
+            evidence_type=evidence_type,
+            title=safe_title,
             content_ref="",
-            content_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
-            size_bytes=len(content.encode("utf-8")),
+            content_sha256=hashlib.sha256(encoded).hexdigest(),
+            size_bytes=len(encoded),
             redaction_state="redacted",
-            source_ref=job_id,
+            source_ref=source_ref,
         )
         destination = self.root / f"{evidence.id}.txt"
         try:
-            destination.write_text(content, encoding="utf-8")
-            destination.chmod(0o600)
+            destination.write_bytes(encoded)
+            if os.name != "nt":
+                destination.chmod(0o600)
             evidence.content_ref = str(destination)
             with self.db.transaction() as cur:
                 cur.execute(
@@ -82,6 +115,16 @@ class EvidenceRepository:
             destination.unlink(missing_ok=True)
             raise
         return evidence
+
+    def create_tool_output(self, program_id: str, job_id: str, tool_name: str, stdout: str, stderr: str) -> Evidence:
+        safe_tool_name = re.sub(r"[^A-Za-z0-9_.:-]", "_", tool_name)[:80] or "tool"
+        return self.create_text_evidence(
+            program_id=program_id,
+            evidence_type=EvidenceType.TOOL_OUTPUT,
+            title=f"{safe_tool_name} output",
+            raw_content=f"[stdout]\n{stdout}\n\n[stderr]\n{stderr}",
+            source_ref=job_id,
+        )
 
 
 class ProgramRepository:

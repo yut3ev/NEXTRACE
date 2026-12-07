@@ -40,8 +40,8 @@ from nextrace.infrastructure.database.repositories import (
     ResourceRepository,
     TrafficRecordRepository,
 )
-from nextrace.infrastructure.imports.nextrace_importer import NEXTRACEImporter
 from nextrace.infrastructure.imports.har_importer import HarImporter
+from nextrace.infrastructure.imports.nextrace_importer import NEXTRACEImporter
 from nextrace.infrastructure.imports.raw_http_importer import RawHttpImporter
 from nextrace.security.redaction import RedactionEngine
 from nextrace.ui.components.badges import MethodBadge, StatusCodeBadge

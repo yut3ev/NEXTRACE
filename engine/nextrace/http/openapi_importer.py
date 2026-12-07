@@ -6,11 +6,12 @@ from urllib.parse import urlparse
 import yaml
 
 from nextrace.domain.enums import AssetType, ScopeStatus
-from nextrace.domain.models import Asset
+from nextrace.domain.models import Asset, AssetObservation
 from nextrace.scope.guard import ScopeGuard
 from nextrace.storage.repositories import AssetRepository
 
 MAX_OPENAPI_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_OPENAPI_INLINE_BYTES = 8 * 1024 * 1024  # 8 MB inline IPC bound
 
 
 class OpenAPIImportError(ValueError):
@@ -37,6 +38,19 @@ class OpenAPIImporter:
             raise OpenAPIImportError(f"OpenAPI file size exceeds limit: {file_size} bytes")
 
         raw_content = path.read_text(encoding="utf-8", errors="replace")
+        return self.import_content(raw_content, program_id, scope_guard, source_name=path.name)
+
+    def import_content(
+        self,
+        raw_content: str,
+        program_id: str,
+        scope_guard: ScopeGuard,
+        source_name: str = "openapi_import",
+        max_bytes: int = MAX_OPENAPI_FILE_BYTES,
+    ) -> List[Asset]:
+        encoded_size = len(raw_content.encode("utf-8"))
+        if encoded_size > max_bytes:
+            raise OpenAPIImportError(f"OpenAPI content size exceeds limit: {encoded_size} bytes")
 
         # Parse YAML or JSON safely
         try:
@@ -47,13 +61,14 @@ class OpenAPIImporter:
         except Exception as e:
             raise OpenAPIImportError(f"Failed to parse OpenAPI YAML/JSON: {str(e)}") from e
 
-        if not isinstance(spec, dict):
-            raise OpenAPIImportError("OpenAPI specification must be a dictionary")
+        if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+            raise OpenAPIImportError("OpenAPI specification must be a dictionary with a paths object")
 
         # Extract base host / servers
         base_host = ""
         if "servers" in spec and isinstance(spec["servers"], list) and spec["servers"]:
-            server_url = spec["servers"][0].get("url", "")
+            first_server = spec["servers"][0]
+            server_url = first_server.get("url", "") if isinstance(first_server, dict) else ""
             if server_url.startswith("http"):
                 base_host = urlparse(server_url).hostname or ""
             else:
@@ -82,7 +97,15 @@ class OpenAPIImporter:
                         scope_status=dec.status if dec.canonical_host != "invalid" else ScopeStatus.UNKNOWN,
                         importance=2,
                     )
-                    self.asset_repo.upsert(asset)
-                    created_assets.append(asset)
+                    saved = self.asset_repo.upsert(asset)
+                    self.asset_repo.add_observation(
+                        AssetObservation(
+                            asset_id=saved.id,
+                            source_type="import",
+                            source_name=f"openapi:{source_name[:80]}",
+                            summary_json={"method": method.upper(), "route": route, "collector_name": "OpenAPIImporter"},
+                        )
+                    )
+                    created_assets.append(saved)
 
         return created_assets

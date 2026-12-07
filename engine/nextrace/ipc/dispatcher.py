@@ -1,18 +1,40 @@
+import importlib.util
 import logging
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from nextrace.domain.enums import FindingStatus, JobStatus, JobType, MatcherType, ScopeRuleType
-from nextrace.domain.models import Job, JobEvent, Program, ScopeRule
+from nextrace.ai.consent_pipeline import ConsentPipeline
+from nextrace.ai.gemini_provider import GeminiProvider
+from nextrace.domain.diff import calculate_asset_diff
+from nextrace.domain.enums import (
+    AnalysisType,
+    AuditEventType,
+    Confidence,
+    EvidenceType,
+    FindingStatus,
+    JobStatus,
+    JobType,
+    MatcherType,
+    ScopeRuleType,
+    Severity,
+)
+from nextrace.domain.models import AuditEvent, Finding, Job, JobEvent, Program, ScopeRule
+from nextrace.findings.dedup import DuplicateDetector
+from nextrace.findings.taxonomy import finding_taxonomy
+from nextrace.http.har_importer import HarImportError, HarImporter, MAX_HAR_INLINE_BYTES
+from nextrace.http.openapi_importer import MAX_OPENAPI_INLINE_BYTES, OpenAPIImportError, OpenAPIImporter
 from nextrace.ipc.protocol import IPCError, IPCRequest, IPCResponse
 from nextrace.jobs.orchestrator import JobOrchestrator
 from nextrace.planning.test_planner import TestPlanner, planned_test_to_dict
+from nextrace.reporting.generator import ReportGenerator
 from nextrace.scope.guard import ScopeGuard
-from nextrace.storage.database import Database
+from nextrace.security.redaction import RedactionEngine
+from nextrace.security.secrets import SecretStore
 from nextrace.standards.repository import StandardsChecklistRepository, StandardsValidationError
-from nextrace.findings.taxonomy import finding_taxonomy
+from nextrace.storage.database import Database
 from nextrace.storage.repositories import (
     AssetRepository,
     AuditRepository,
@@ -45,6 +67,8 @@ class CommandDispatcher:
         event_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
         database: Optional[Database] = None,
         evidence_repo: Optional[EvidenceRepository] = None,
+        secret_store: Optional[SecretStore] = None,
+        ai_provider_factory: Optional[Callable[[SecretStore, str], Any]] = None,
     ):
         self.program_repo = program_repo
         self.scope_repo = scope_repo
@@ -56,6 +80,8 @@ class CommandDispatcher:
         self.event_sink = event_sink
         self.database = database
         self.evidence_repo = evidence_repo
+        self._secret_store = secret_store
+        self._ai_provider_factory = ai_provider_factory or (lambda store, model: GeminiProvider(store, model_id=model))
         self._orchestrator = JobOrchestrator(
             self.job_repo,
             self.scope_repo,
@@ -80,6 +106,9 @@ class CommandDispatcher:
             "scope.evaluate": self._cmd_scope_evaluate,
             "assets.list": self._cmd_assets_list,
             "assets.observations": self._cmd_assets_observations,
+            "assets.diff": self._cmd_assets_diff,
+            "imports.har": self._cmd_imports_har,
+            "imports.openapi": self._cmd_imports_openapi,
             "planner.plan": self._cmd_planner_plan,
             "jobs.list": self._cmd_jobs_list,
             "jobs.preflight": self._cmd_jobs_preflight,
@@ -87,12 +116,24 @@ class CommandDispatcher:
             "jobs.cancel": self._cmd_jobs_cancel,
             "jobs.resume": self._cmd_jobs_resume,
             "database.backup": self._cmd_database_backup,
+            "storage.status": self._cmd_storage_status,
             "jobs.get": self._cmd_jobs_get,
             "jobs.list_events": self._cmd_jobs_list_events,
             "findings.list": self._cmd_findings_list,
             "findings.get": self._cmd_findings_get,
+            "findings.create": self._cmd_findings_create,
+            "findings.link_evidence": self._cmd_findings_link_evidence,
+            "findings.duplicates": self._cmd_findings_duplicates,
             "findings.update_status": self._cmd_findings_update_status,
             "evidence.list": self._cmd_evidence_list,
+            "evidence.create": self._cmd_evidence_create,
+            "evidence.get_content": self._cmd_evidence_get_content,
+            "reports.generate": self._cmd_reports_generate,
+            "ai.status": self._cmd_ai_status,
+            "ai.configure": self._cmd_ai_configure,
+            "ai.test_connection": self._cmd_ai_test_connection,
+            "ai.preview": self._cmd_ai_preview,
+            "ai.analyze": self._cmd_ai_analyze,
             "standards.list": self._cmd_standards_list,
             "standards.set_status": self._cmd_standards_set_status,
             "standards.link_finding": self._cmd_standards_link_finding,
@@ -191,20 +232,50 @@ class CommandDispatcher:
     def _cmd_scope_create_rule(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         pid = payload.get("program_id")
         pattern = payload.get("pattern")
-        if not pid or not pattern:
+        if not pid or not isinstance(pattern, str) or not pattern.strip():
             raise IPCError("INVALID_ARGUMENTS", "program_id and pattern are required")
+        if self.program_repo.get(pid) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        try:
+            rule_type = ScopeRuleType(payload.get("rule_type", "include"))
+            matcher_type = MatcherType(payload.get("matcher_type", "domain"))
+        except (TypeError, ValueError):
+            raise IPCError("INVALID_ARGUMENTS", "Invalid rule_type or matcher_type") from None
+
+        raw_scheme = payload.get("scheme")
+        scheme: Optional[str] = None
+        if raw_scheme is not None and str(raw_scheme).strip():
+            scheme = str(raw_scheme).strip().lower()
+            if scheme not in {"http", "https"}:
+                raise IPCError("INVALID_ARGUMENTS", "scheme must be 'http' or 'https'")
+
+        raw_port = payload.get("port")
+        port: Optional[int] = None
+        if raw_port is not None and str(raw_port).strip() != "":
+            try:
+                port = int(raw_port)
+            except (TypeError, ValueError):
+                raise IPCError("INVALID_ARGUMENTS", "port must be an integer between 1 and 65535") from None
+            if not 1 <= port <= 65535:
+                raise IPCError("INVALID_ARGUMENTS", "port must be an integer between 1 and 65535")
 
         rule = ScopeRule(
             program_id=pid,
-            rule_type=ScopeRuleType(payload.get("rule_type", "include")),
-            matcher_type=MatcherType(payload.get("matcher_type", "domain")),
+            rule_type=rule_type,
+            matcher_type=matcher_type,
             pattern=pattern.strip(),
-            scheme=payload.get("scheme"),
-            port=payload.get("port"),
-            wildcard=bool(payload.get("wildcard", False)),
+            scheme=scheme,
+            port=port,
+            wildcard=bool(payload.get("wildcard", False)) if matcher_type == MatcherType.DOMAIN else False,
             notes=payload.get("notes"),
         )
         created = self.scope_repo.create(rule)
+        self._safe_audit(
+            AuditEventType.SCOPE_CHANGED,
+            "scope_rule",
+            created.id,
+            f"Added {created.rule_type.value} {created.matcher_type.value} rule '{created.pattern}'",
+        )
         return created.model_dump()
 
     def _cmd_scope_delete_rule(self, payload: Dict[str, Any]) -> Dict[str, bool]:
@@ -695,3 +766,489 @@ class CommandDispatcher:
         limit = payload.get("limit", 100)
         events = self.audit_repo.list_events(limit)
         return [e.model_dump() for e in events]
+
+    def _get_secret_store(self) -> SecretStore:
+        if self._secret_store is not None:
+            return self._secret_store
+        if self.database is None:
+            raise IPCError("UNAVAILABLE", "Secret storage is not configured in this engine process")
+        self._secret_store = SecretStore(self.database.db_path.parent)
+        return self._secret_store
+
+    def _get_evidence_repo(self) -> EvidenceRepository:
+        if self.evidence_repo is not None:
+            return self.evidence_repo
+        if self.database is None:
+            raise IPCError("UNAVAILABLE", "Evidence storage is not configured in this engine process")
+        self.evidence_repo = EvidenceRepository(self.database)
+        return self.evidence_repo
+
+    def _safe_audit(self, action: AuditEventType, entity_type: str, entity_id: str, summary: str, result: str = "success") -> None:
+        try:
+            self.audit_repo.log(
+                AuditEvent(
+                    action=action,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    result=result,
+                    summary_safe=RedactionEngine().redact_text(summary)[:500],
+                )
+            )
+        except Exception:
+            logger.debug("Audit log write skipped for %s", action.value)
+
+    def _cmd_evidence_create(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        title = payload.get("title")
+        content = payload.get("content")
+        raw_type = payload.get("evidence_type", "log_snippet")
+        source_ref = payload.get("source_ref")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 160:
+            raise IPCError("INVALID_ARGUMENTS", "title must be a non-empty string up to 160 characters")
+        if not isinstance(content, str) or not content.strip():
+            raise IPCError("INVALID_ARGUMENTS", "content must be a non-empty text payload")
+        if len(content.encode("utf-8")) > 2 * 1024 * 1024:
+            raise IPCError("INVALID_ARGUMENTS", "Evidence content must not exceed 2 MiB")
+        try:
+            evidence_type = EvidenceType(raw_type)
+        except (TypeError, ValueError):
+            raise IPCError("INVALID_ARGUMENTS", "Unsupported evidence_type") from None
+        repo = self._get_evidence_repo()
+        created = repo.create_text_evidence(
+            program_id=program_id,
+            evidence_type=evidence_type,
+            title=title.strip(),
+            raw_content=content,
+            source_ref=str(source_ref)[:200] if source_ref else "manual_entry",
+        )
+        return created.model_dump()
+
+    def _cmd_evidence_get_content(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        evidence_id = payload.get("evidence_id")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if not isinstance(evidence_id, str) or not evidence_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "evidence_id is required")
+        repo = self._get_evidence_repo()
+        item = repo.get(evidence_id)
+        if item is None or item.program_id != program_id:
+            raise IPCError("NOT_FOUND", "Evidence item does not exist in the selected program")
+        content = repo.read_content(evidence_id)
+        return {
+            **item.model_dump(),
+            "content": content if content is not None else "",
+        }
+
+    def _cmd_findings_create(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        title = payload.get("title")
+        category = payload.get("category")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 300:
+            raise IPCError("INVALID_ARGUMENTS", "title must be a non-empty string up to 300 characters")
+        if not isinstance(category, str) or not category.strip() or len(category.strip()) > 100:
+            raise IPCError("INVALID_ARGUMENTS", "category must be a non-empty string up to 100 characters")
+        try:
+            severity = Severity(payload.get("severity", "unrated"))
+            confidence = Confidence(payload.get("confidence", "medium"))
+        except (TypeError, ValueError):
+            raise IPCError("INVALID_ARGUMENTS", "Invalid severity or confidence value") from None
+
+        asset_id = payload.get("asset_id") or None
+        if asset_id is not None:
+            asset = self.asset_repo.get_by_id(str(asset_id))
+            if asset is None or asset.program_id != program_id:
+                raise IPCError("NOT_FOUND", "Referenced asset does not belong to the selected program")
+
+        raw_evidence_ids = payload.get("evidence_ids") or []
+        if not isinstance(raw_evidence_ids, list) or len(raw_evidence_ids) > 50:
+            raise IPCError("INVALID_ARGUMENTS", "evidence_ids must be an array of at most 50 IDs")
+        evidence_ids: List[str] = []
+        if raw_evidence_ids:
+            ev_repo = self._get_evidence_repo()
+            for eid in raw_evidence_ids:
+                if not isinstance(eid, str) or not eid.strip():
+                    raise IPCError("INVALID_ARGUMENTS", "Each evidence_id must be a non-empty string")
+                item = ev_repo.get(eid)
+                if item is None or item.program_id != program_id:
+                    raise IPCError("NOT_FOUND", f"Evidence '{eid}' does not exist in the selected program")
+                if eid not in evidence_ids:
+                    evidence_ids.append(eid)
+
+        redactor = RedactionEngine()
+
+        def clean_opt(name: str, limit: int = 8000) -> Optional[str]:
+            val = payload.get(name)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise IPCError("INVALID_ARGUMENTS", f"{name} must be a string")
+            text = val.strip()
+            if not text:
+                return None
+            if len(text) > limit:
+                raise IPCError("INVALID_ARGUMENTS", f"{name} must not exceed {limit} characters")
+            return redactor.redact_text(text)
+
+        # New findings always enter unverified; explicit human review + evidence are required for verification.
+        finding = Finding(
+            program_id=program_id,
+            asset_id=asset_id,
+            title=redactor.redact_text(title.strip()),
+            category=category.strip(),
+            severity=severity,
+            confidence=confidence,
+            status=FindingStatus.NEEDS_REVIEW if evidence_ids else FindingStatus.CANDIDATE,
+            impact=clean_opt("impact"),
+            actual_behavior=clean_opt("actual_behavior"),
+            expected_behavior=clean_opt("expected_behavior"),
+            reproduction_steps_md=clean_opt("reproduction_steps_md"),
+            remediation_md=clean_opt("remediation_md"),
+            evidence_ids=evidence_ids,
+        )
+        existing = self.finding_repo.list_by_program(program_id)
+        created = self.finding_repo.create(finding)
+        duplicates = DuplicateDetector().find_duplicates(created, existing)
+        self._safe_audit(
+            AuditEventType.FINDING_CREATED,
+            "finding",
+            created.id,
+            f"Recorded candidate finding '{created.title[:80]}' ({created.severity.value})",
+        )
+        return {
+            **created.model_dump(),
+            "taxonomy": finding_taxonomy(created),
+            "potential_duplicates": [d.model_dump() for d in duplicates],
+        }
+
+    def _cmd_findings_link_evidence(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        finding_id = payload.get("finding_id")
+        evidence_id = payload.get("evidence_id")
+        if not all(isinstance(v, str) and v.strip() for v in (program_id, finding_id, evidence_id)):
+            raise IPCError("INVALID_ARGUMENTS", "program_id, finding_id, and evidence_id are required")
+        finding = self.finding_repo.get(finding_id)
+        if finding is None or finding.program_id != program_id:
+            raise IPCError("NOT_FOUND", "Finding does not exist in the selected program")
+        ev_repo = self._get_evidence_repo()
+        evidence = ev_repo.get(evidence_id)
+        if evidence is None or evidence.program_id != program_id:
+            raise IPCError("NOT_FOUND", "Evidence does not exist in the selected program")
+        self.finding_repo.link_evidence(finding_id, evidence_id)
+        updated = self.finding_repo.get(finding_id)
+        if updated is None:
+            raise IPCError("INTERNAL_ERROR", "Finding could not be reloaded after linking evidence")
+        return {**updated.model_dump(), "taxonomy": finding_taxonomy(updated)}
+
+    def _cmd_findings_duplicates(self, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        program_id = payload.get("program_id")
+        finding_id = payload.get("finding_id")
+        if not all(isinstance(v, str) and v.strip() for v in (program_id, finding_id)):
+            raise IPCError("INVALID_ARGUMENTS", "program_id and finding_id are required")
+        finding = self.finding_repo.get(finding_id)
+        if finding is None or finding.program_id != program_id:
+            raise IPCError("NOT_FOUND", "Finding does not exist in the selected program")
+        candidates = self.finding_repo.list_by_program(program_id)
+        return [d.model_dump() for d in DuplicateDetector().find_duplicates(finding, candidates)]
+
+    def _cmd_imports_har(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        content = payload.get("content")
+        filename = str(payload.get("filename") or "import.har").strip()[:120]
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if not isinstance(content, str) or not content.strip():
+            raise IPCError("INVALID_ARGUMENTS", "HAR content is required")
+        rules = self.scope_repo.list_by_program(program_id)
+        guard = ScopeGuard(rules)
+        importer = HarImporter(self.asset_repo)
+        try:
+            exchanges = importer.import_content(
+                content,
+                program_id,
+                guard,
+                source_name=filename,
+                max_bytes=MAX_HAR_INLINE_BYTES,
+            )
+        except HarImportError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+        assets = self.asset_repo.list_by_program(program_id)
+        in_scope = sum(1 for a in assets if a.scope_status.value == "in_scope")
+        out_scope = sum(1 for a in assets if a.scope_status.value == "out_of_scope")
+        self._safe_audit(
+            AuditEventType.ASSET_DISCOVERED,
+            "program",
+            program_id,
+            f"Imported HAR '{filename}' ({len(exchanges)} exchanges; no live requests replayed)",
+        )
+        return {
+            "imported_exchanges": len(exchanges),
+            "persisted_assets": len(assets),
+            "in_scope_assets": in_scope,
+            "out_of_scope_assets": out_scope,
+            "network_used": False,
+        }
+
+    def _cmd_imports_openapi(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        content = payload.get("content")
+        filename = str(payload.get("filename") or "openapi.json").strip()[:120]
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if not isinstance(content, str) or not content.strip():
+            raise IPCError("INVALID_ARGUMENTS", "OpenAPI content is required")
+        rules = self.scope_repo.list_by_program(program_id)
+        guard = ScopeGuard(rules)
+        importer = OpenAPIImporter(self.asset_repo)
+        try:
+            created = importer.import_content(
+                content,
+                program_id,
+                guard,
+                source_name=filename,
+                max_bytes=MAX_OPENAPI_INLINE_BYTES,
+            )
+        except OpenAPIImportError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+        in_scope = sum(1 for a in created if a.scope_status.value == "in_scope")
+        out_scope = sum(1 for a in created if a.scope_status.value == "out_of_scope")
+        self._safe_audit(
+            AuditEventType.ASSET_DISCOVERED,
+            "program",
+            program_id,
+            f"Imported OpenAPI '{filename}' ({len(created)} endpoint assets; offline only)",
+        )
+        return {
+            "imported_endpoints": len(created),
+            "in_scope_endpoints": in_scope,
+            "out_of_scope_endpoints": out_scope,
+            "network_used": False,
+        }
+
+    def _cmd_assets_diff(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        since_iso = payload.get("since_iso")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        assets = self.asset_repo.list_by_program(program_id)
+        if isinstance(since_iso, str) and since_iso.strip():
+            cutoff = since_iso.strip()
+            prior = [a for a in assets if a.first_seen_at < cutoff]
+            current = list(assets)
+        else:
+            # Default window: compare older assets against assets seen in the latest 24h
+            prior = [a for a in assets if a.first_seen_at != a.last_seen_at]
+            current = list(assets)
+        diff = calculate_asset_diff(prior, current)
+        return diff.model_dump()
+
+    def _cmd_reports_generate(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        fmt = str(payload.get("format") or "markdown").strip().lower()
+        verified_only = bool(payload.get("verified_only", False))
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        program = self.program_repo.get(program_id)
+        if program is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        if fmt not in {"markdown", "html", "json", "csv", "sarif"}:
+            raise IPCError("INVALID_ARGUMENTS", "format must be markdown, html, json, csv, or sarif")
+        assets = self.asset_repo.list_by_program(program_id)
+        findings = self.finding_repo.list_by_program(program_id)
+        if verified_only:
+            findings = [f for f in findings if f.status == FindingStatus.VERIFIED]
+        evidence_items = self._get_evidence_repo().list_by_program(program_id) if self.database is not None or self.evidence_repo is not None else []
+        generator = ReportGenerator()
+        if fmt == "markdown":
+            content, ext, mime = generator.generate_markdown(program, findings, assets, evidence_items), "md", "text/markdown"
+        elif fmt == "html":
+            content, ext, mime = generator.generate_html(program, findings, assets, evidence_items), "html", "text/html"
+        elif fmt == "json":
+            content, ext, mime = generator.generate_json(program, findings, assets, evidence_items), "json", "application/json"
+        elif fmt == "csv":
+            content, ext, mime = generator.generate_csv(findings), "csv", "text/csv"
+        else:
+            content, ext, mime = generator.generate_sarif(findings), "sarif", "application/json"
+        safe_prog = re.sub(r"[^A-Za-z0-9_-]+", "_", program.name).strip("_") or "Assessment"
+        filename = f"NEXTRACE_Report_{safe_prog}.{ext}"
+        self._safe_audit(
+            AuditEventType.REPORT_EXPORTED,
+            "program",
+            program_id,
+            f"Generated {fmt.upper()} report with {len(findings)} findings and {len(assets)} assets",
+        )
+        return {
+            "format": fmt,
+            "filename": filename,
+            "mime_type": mime,
+            "content": content,
+            "counts": {
+                "assets": len(assets),
+                "findings": len(findings),
+                "verified": sum(1 for f in findings if f.status == FindingStatus.VERIFIED),
+                "evidence": len(evidence_items),
+            },
+        }
+
+    def _cmd_storage_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        sqlcipher_available = importlib.util.find_spec("sqlcipher3") is not None
+        keyring_available = importlib.util.find_spec("keyring") is not None
+        if self.database is None:
+            return {
+                "configured": False,
+                "encrypted": False,
+                "sqlcipher_available": sqlcipher_available,
+                "keyring_available": keyring_available,
+            }
+        return {
+            "configured": True,
+            "db_path": str(self.database.db_path),
+            "encrypted": self.database.is_encrypted,
+            "sqlcipher_available": sqlcipher_available,
+            "keyring_available": keyring_available,
+        }
+
+    def _cmd_ai_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        store = self._get_secret_store()
+        has_key = bool(store.get_secret("gemini", "api_key"))
+        model_id = str(self.settings_repo.get("ai.model_id", "gemini-2.5-flash"))
+        offline_mode = bool(self.settings_repo.get("ai.offline_mode", not has_key))
+        return {
+            "configured": has_key,
+            "key_storage": store.key_storage,
+            "model_id": model_id,
+            "offline_mode": offline_mode or (not has_key),
+        }
+
+    def _cmd_ai_configure(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        store = self._get_secret_store()
+        clear_key = bool(payload.get("clear_key", False))
+        api_key = payload.get("api_key")
+        model_id = payload.get("model_id")
+        offline_mode = payload.get("offline_mode")
+
+        if clear_key:
+            store.delete_secret("gemini", "api_key")
+        elif api_key is not None:
+            if not isinstance(api_key, str) or not api_key.strip() or len(api_key.strip()) > 512:
+                raise IPCError("INVALID_ARGUMENTS", "api_key must be a non-empty string")
+            store.store_secret("gemini", "api_key", api_key.strip())
+
+        if model_id is not None:
+            if not isinstance(model_id, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{2,64}", model_id.strip()):
+                raise IPCError("INVALID_ARGUMENTS", "Invalid model_id format")
+            self.settings_repo.set("ai.model_id", model_id.strip())
+
+        if offline_mode is not None:
+            self.settings_repo.set("ai.offline_mode", bool(offline_mode))
+
+        return self._cmd_ai_status({})
+
+    def _cmd_ai_test_connection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        store = self._get_secret_store()
+        model_id = str(self.settings_repo.get("ai.model_id", "gemini-2.5-flash"))
+        if bool(self.settings_repo.get("ai.offline_mode", False)):
+            return {"ok": False, "message": "Offline mode is enabled; disable offline mode to test Gemini connectivity."}
+        provider = self._ai_provider_factory(store, model_id)
+        ok, message = provider.test_connection()
+        return {"ok": ok, "message": RedactionEngine().redact_text(message)}
+
+    def _build_ai_context(self, payload: Dict[str, Any]) -> tuple[AnalysisType, str, List[Dict[str, Any]], List[str], Optional[str]]:
+        program_id = payload.get("program_id")
+        raw_type = payload.get("analysis_type", "target_overview")
+        finding_id = payload.get("finding_id")
+        user_notes = payload.get("user_notes")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        program = self.program_repo.get(program_id)
+        if program is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        try:
+            analysis_type = AnalysisType(raw_type)
+        except (TypeError, ValueError):
+            raise IPCError("INVALID_ARGUMENTS", "Unsupported analysis_type") from None
+        if user_notes is not None and (not isinstance(user_notes, str) or len(user_notes) > 2000):
+            raise IPCError("INVALID_ARGUMENTS", "user_notes must be a string up to 2000 characters")
+
+        assets = self.asset_repo.list_by_program(program_id)[:25]
+        findings = self.finding_repo.list_by_program(program_id)
+        selected_findings = [f for f in findings if f.id == finding_id] if finding_id else findings[:10]
+        if finding_id and not selected_findings:
+            raise IPCError("NOT_FOUND", "Selected finding does not exist in this program")
+
+        ev_repo = self._get_evidence_repo()
+        evidence_items = ev_repo.list_by_program(program_id, limit=20)
+        evidence_snippets: List[Dict[str, Any]] = []
+        available_ids: List[str] = []
+        for item in evidence_items:
+            available_ids.append(item.id)
+            snippet = (ev_repo.read_content(item.id, max_bytes=4096) or "")[:1200]
+            evidence_snippets.append({
+                "evidence_id": item.id,
+                "type": item.evidence_type.value,
+                "title": item.title,
+                "excerpt": snippet,
+            })
+
+        summary_lines = [
+            f"Program: {program.name}",
+            f"Recorded assets (sample): {', '.join(a.canonical_value for a in assets[:15]) or 'none'}",
+            f"Recorded findings: {', '.join(f'{f.title} [{f.severity.value}/{f.status.value}]' for f in selected_findings) or 'none'}",
+        ]
+        return analysis_type, "\n".join(summary_lines), evidence_snippets, available_ids, user_notes
+
+    def _cmd_ai_preview(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        analysis_type, target_summary, snippets, available_ids, user_notes = self._build_ai_context(payload)
+        preview = ConsentPipeline().generate_preview(
+            analysis_type=analysis_type,
+            target_summary=target_summary,
+            evidence_snippets=snippets,
+            available_evidence_ids=available_ids,
+            user_notes=user_notes,
+        )
+        return preview.model_dump()
+
+    def _cmd_ai_analyze(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if payload.get("consent_granted") is not True:
+            raise IPCError("CONSENT_REQUIRED", "Explicit user consent_granted=true is required before dispatching AI requests")
+        if bool(self.settings_repo.get("ai.offline_mode", False)):
+            raise IPCError("OFFLINE_MODE", "AI analysis is disabled while offline mode is active")
+        analysis_type, target_summary, snippets, available_ids, user_notes = self._build_ai_context(payload)
+        pipeline = ConsentPipeline()
+        preview = pipeline.generate_preview(
+            analysis_type=analysis_type,
+            target_summary=target_summary,
+            evidence_snippets=snippets,
+            available_evidence_ids=available_ids,
+            user_notes=user_notes,
+        )
+        preview.user_consent_granted = True
+        request = pipeline.build_authorized_request(preview, user_notes=user_notes)
+        store = self._get_secret_store()
+        model_id = str(self.settings_repo.get("ai.model_id", "gemini-2.5-flash"))
+        provider = self._ai_provider_factory(store, model_id)
+        try:
+            output = provider.analyze(request)
+        except Exception as err:
+            raise IPCError("AI_ERROR", RedactionEngine().redact_text(str(err))) from err
+        self._safe_audit(
+            AuditEventType.AI_ANALYSIS_REQUESTED,
+            "program",
+            str(payload.get("program_id")),
+            f"Completed consent-gated AI analysis ({analysis_type.value}) with {len(available_ids)} evidence refs",
+        )
+        return output.model_dump()

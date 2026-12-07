@@ -5,8 +5,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from nextrace.infrastructure.imports import (
-    NEXTRACEImporter,
     HarImporter,
+    NEXTRACEImporter,
     RawHttpImporter,
 )
 

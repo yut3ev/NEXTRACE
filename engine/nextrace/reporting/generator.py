@@ -52,7 +52,8 @@ class ReportGenerator:
         md.append("| Title | Category | Severity | Confidence | Status |")
         md.append("| :--- | :--- | :--- | :--- | :--- |")
         for f in findings:
-            md.append(f"| {f.title} | {f.category} | {f.severity.value.upper()} | {f.confidence.value} | {f.status.value} |")
+            safe_title = self.redactor.redact_text(f.title)
+            md.append(f"| {safe_title} | {f.category} | {f.severity.value.upper()} | {f.confidence.value} | {f.status.value} |")
             taxonomy = finding_taxonomy(f)
             md.append(f"\n**Taxonomy:** `{json.dumps(taxonomy, ensure_ascii=False)}`")
         md.append("\n")
@@ -60,19 +61,19 @@ class ReportGenerator:
         # Detailed Findings
         md.append("## 3. Detailed Vulnerability Analyses")
         for i, f in enumerate(findings, 1):
-            md.append(f"### 3.{i} {f.title}")
+            md.append(f"### 3.{i} {self.redactor.redact_text(f.title)}")
             md.append(f"- **Severity:** `{f.severity.value.upper()}` | **Confidence:** `{f.confidence.value}` | **Status:** `{f.status.value}`")
             if f.review_reason:
-                md.append(f"- **Verification Verification Trace:** {f.review_reason}")
+                md.append(f"- **Verification Trace:** {self.redactor.redact_text(f.review_reason)}")
             md.append("\n#### Impact")
-            md.append(f.impact or "Not specified.")
+            md.append(self.redactor.redact_text(f.impact) if f.impact else "Not specified.")
             md.append("\n#### Actual vs. Expected Behavior")
-            md.append(f"- **Observed Behavior:** {f.actual_behavior or 'N/A'}")
-            md.append(f"- **Expected Authorization:** {f.expected_behavior or 'N/A'}")
+            md.append(f"- **Observed Behavior:** {self.redactor.redact_text(f.actual_behavior) if f.actual_behavior else 'N/A'}")
+            md.append(f"- **Expected Authorization:** {self.redactor.redact_text(f.expected_behavior) if f.expected_behavior else 'N/A'}")
             md.append("\n#### Steps to Reproduce")
-            md.append(f.reproduction_steps_md or "1. Send request with specified parameters.")
+            md.append(self.redactor.redact_text(f.reproduction_steps_md) if f.reproduction_steps_md else "1. Send request with specified parameters.")
             md.append("\n#### Recommended Remediation")
-            md.append(f.remediation_md or "Enforce server-side authorization checks.")
+            md.append(self.redactor.redact_text(f.remediation_md) if f.remediation_md else "Enforce server-side authorization checks.")
             md.append("\n---\n")
 
         # Limitations
@@ -205,13 +206,13 @@ th {{ background: #111827; }}
         for f in findings:
             writer.writerow([
                 escape_csv_cell(f.id),
-                escape_csv_cell(f.title),
+                escape_csv_cell(self.redactor.redact_text(f.title)),
                 escape_csv_cell(f.category),
                 escape_csv_cell(f.severity.value),
                 escape_csv_cell(f.confidence.value),
                 escape_csv_cell(f.status.value),
-                escape_csv_cell(f.impact),
-                escape_csv_cell(f.review_reason),
+                escape_csv_cell(self.redactor.redact_text(f.impact) if f.impact else ""),
+                escape_csv_cell(self.redactor.redact_text(f.review_reason) if f.review_reason else ""),
                 escape_csv_cell(json.dumps(finding_taxonomy(f), ensure_ascii=False)),
             ])
         return output.getvalue()

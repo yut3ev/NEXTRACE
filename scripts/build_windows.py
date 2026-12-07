@@ -122,7 +122,7 @@ def build_executable(clean: bool = True, debug: bool = False) -> Path:
     return output_dir
 
 
-def create_portable_zip(bundle_dir: Path, version: str = "0.1.0") -> Path:
+def create_portable_zip(bundle_dir: Path, version: str = "0.1.1") -> Path:
     """Create a standalone portable ZIP package of the application bundle."""
     print("--> Packaging portable release archive...")
     zip_filename = DIST_DIR / f"NEXTRACE-{version}-windows-x64-portable.zip"
