@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { GitCompare } from "lucide-react";
-import { Asset, AssetDiffResult, AssetObservation, Program, ipc } from "../services/ipc";
+import { GitCompare, Network, Table } from "lucide-react";
+import { Asset, AssetDiffResult, AssetObservation, Program, SurfaceGraphResult, ipc } from "../services/ipc";
 
 interface AssetsPageProps {
   program?: Program;
@@ -19,12 +19,35 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({ program, assets, searchQ
   const [diffResult, setDiffResult] = useState<AssetDiffResult | null>(null);
   const [diffBusy, setDiffBusy] = useState(false);
   const [diffError, setDiffError] = useState("");
+  const [viewMode, setViewMode] = useState<"table" | "graph">("table");
+  const [graphData, setGraphData] = useState<SurfaceGraphResult | null>(null);
+  const [graphBusy, setGraphBusy] = useState(false);
+  const [selectedGraphNode, setSelectedGraphNode] = useState<SurfaceGraphResult["nodes"][number] | null>(null);
 
   useEffect(() => {
     setSelectedAsset(null);
     setDiffResult(null);
     setDiffError("");
+    setGraphData(null);
+    setSelectedGraphNode(null);
   }, [program?.id]);
+
+  const loadGraph = async () => {
+    if (!program?.id) return;
+    setGraphBusy(true);
+    try {
+      const res = await ipc.sendCommand<SurfaceGraphResult>("graph.surface", { program_id: program.id });
+      setGraphData(res);
+    } catch {
+      setGraphData(null);
+    } finally {
+      setGraphBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (viewMode === "graph" && program?.id) void loadGraph();
+  }, [viewMode, program?.id, assets.length]);
 
   const runAssetDiff = async () => {
     if (!program?.id || diffBusy) return;
@@ -87,6 +110,21 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({ program, assets, searchQ
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
           <button
+            className={`btn ${viewMode === "table" ? "btn-primary" : "btn-secondary"}`}
+            onClick={() => setViewMode("table")}
+            style={{ fontSize: "0.8rem" }}
+          >
+            <Table size={14} /> Table
+          </button>
+          <button
+            className={`btn ${viewMode === "graph" ? "btn-primary" : "btn-secondary"}`}
+            onClick={() => setViewMode("graph")}
+            disabled={!program}
+            style={{ fontSize: "0.8rem" }}
+          >
+            <Network size={14} /> Surface Graph
+          </button>
+          <button
             className="btn btn-secondary"
             onClick={() => void runAssetDiff()}
             disabled={!program || diffBusy}
@@ -140,6 +178,80 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({ program, assets, searchQ
         </div>
       )}
 
+      {viewMode === "graph" ? (
+        <div className="card">
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", marginBottom: "0.75rem" }}>
+            <h3 style={{ fontSize: "1rem", fontWeight: 600 }}>Interactive Attack Surface Graph</h3>
+            {graphData && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem" }}>
+                <span className="badge badge-unrated">{graphData.summary.total_nodes} nodes</span>
+                <span className="badge badge-unrated">{graphData.summary.total_edges} edges</span>
+              </div>
+            )}
+          </div>
+          {graphBusy ? (
+            <p style={{ color: "var(--text-muted)" }}>Building attack surface graph…</p>
+          ) : !graphData || graphData.nodes.length === 0 ? (
+            <p style={{ color: "var(--text-muted)" }}>No graph nodes available yet. Import assets or run OSINT/recon to populate the attack surface.</p>
+          ) : (() => {
+            const layers: Record<string, number> = { program: 0, domain: 1, subdomain: 1, ip: 1, url: 2, endpoint: 2, service: 2, technology: 3, finding: 4, evidence: 5 };
+            const grouped: Record<number, typeof graphData.nodes> = {};
+            for (const n of graphData.nodes) {
+              const col = layers[n.kind] ?? 2;
+              (grouped[col] ||= []).push(n);
+            }
+            const pos: Record<string, { x: number; y: number }> = {};
+            const colKeys = Object.keys(grouped).map(Number).sort((a, b) => a - b);
+            const width = Math.max(760, colKeys.length * 165);
+            let maxRows = 1;
+            colKeys.forEach((col, ci) => {
+              const list = grouped[col];
+              maxRows = Math.max(maxRows, list.length);
+              list.forEach((n, ri) => {
+                pos[n.id] = { x: 85 + ci * 155, y: 45 + ri * 56 };
+              });
+            });
+            const height = Math.max(260, maxRows * 56 + 50);
+            const colorByKind: Record<string, string> = {
+              program: "#FF3B30", domain: "#38bdf8", subdomain: "#38bdf8", ip: "#818cf8",
+              url: "#34d399", endpoint: "#34d399", technology: "#f59e0b", finding: "#ef4444", evidence: "#94a3b8",
+            };
+            return (
+              <div>
+                <div style={{ overflowX: "auto", border: "1px solid var(--border)", borderRadius: "var(--radius-md)", background: "var(--bg-primary)" }}>
+                  <svg width={width} height={height} role="img" aria-label="Attack surface graph">
+                    {graphData.edges.map((e, i) => {
+                      const s = pos[e.source];
+                      const t = pos[e.target];
+                      if (!s || !t) return null;
+                      return <line key={i} x1={s.x} y1={s.y} x2={t.x} y2={t.y} stroke="rgba(148,163,184,0.35)" strokeWidth={1.2} />;
+                    })}
+                    {graphData.nodes.map((n) => {
+                      const p = pos[n.id];
+                      if (!p) return null;
+                      const fill = colorByKind[n.kind] || "#64748b";
+                      return (
+                        <g key={n.id} style={{ cursor: "pointer" }} onClick={() => setSelectedGraphNode(n)}>
+                          <circle cx={p.x} cy={p.y} r={11} fill={fill} stroke="#0f172a" strokeWidth={2} />
+                          <text x={p.x} y={p.y + 24} textAnchor="middle" fill="#cbd5e1" fontSize="10" fontFamily="monospace">
+                            {n.label.length > 22 ? n.label.slice(0, 20) + "…" : n.label}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </svg>
+                </div>
+                {selectedGraphNode && (
+                  <div className="notice notice-info" style={{ marginTop: "0.75rem" }}>
+                    <strong>[{selectedGraphNode.kind.toUpperCase()}] {selectedGraphNode.label}</strong>
+                    <span style={{ fontSize: "0.75rem", marginLeft: "0.5rem" }}>{JSON.stringify(selectedGraphNode.meta)}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+      ) : (
       <div style={{ display: "grid", gridTemplateColumns: selectedAsset ? "1fr 340px" : "1fr", gap: "1.5rem" }}>
         <div className="table-container">
           <table className="data-table">
@@ -268,6 +380,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({ program, assets, searchQ
           </div>
         )}
       </div>
+      )}
     </div>
   );
 };

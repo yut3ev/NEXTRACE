@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from "react";
-import { Copy, ExternalLink, RefreshCw } from "lucide-react";
-import { ToolStatus, ipc } from "../services/ipc";
+import { Copy, ExternalLink, RefreshCw, Shield } from "lucide-react";
+import { EgressStatus, ToolStatus, ipc } from "../services/ipc";
 
 export const ToolchainPage: React.FC = () => {
   const [tools, setTools] = useState<ToolStatus[]>([]);
+  const [egress, setEgress] = useState<EgressStatus | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -11,8 +12,12 @@ export const ToolchainPage: React.FC = () => {
   }, []);
 
   const loadTools = async () => {
-    const list = await ipc.sendCommand<ToolStatus[]>("tools.registry");
+    const [list, egressStatus] = await Promise.all([
+      ipc.sendCommand<ToolStatus[]>("tools.registry"),
+      ipc.sendCommand<EgressStatus>("egress.status").catch(() => null),
+    ]);
     setTools(list);
+    setEgress(egressStatus);
   };
 
   const copyCommand = (toolId: string, cmd: string) => {
@@ -43,6 +48,24 @@ export const ToolchainPage: React.FC = () => {
           <RefreshCw size={14} /> Recheck Installed Tools
         </button>
       </div>
+
+      {egress && (
+        <div className="card" style={{ marginBottom: "1.25rem" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", marginBottom: "0.5rem" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+              <Shield size={17} color="var(--accent)" />
+              <h3 style={{ fontSize: "1rem", fontWeight: 600 }}>Network Egress Policy</h3>
+            </div>
+            <span className={`badge ${egress.active_allowed ? "badge-in-scope" : "badge-medium"}`}>
+              {egress.active_allowed ? `Active enabled (${egress.enforcement})` : "Fail-closed (Passive only)"}
+            </span>
+          </div>
+          <p style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginBottom: "0.5rem" }}>{egress.reason}</p>
+          <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+            Backend env: <code>NEXTRACE_EGRESS_BACKEND={egress.configured_backend}</code> · Supported: {egress.supported_backends.join(" · ")}
+          </div>
+        </div>
+      )}
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr", gap: "1rem" }}>
         {tools.map((tool) => {

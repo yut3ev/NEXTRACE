@@ -204,6 +204,107 @@ export interface AssetDiffResult {
   };
 }
 
+export interface OSINTProvider {
+  id: string;
+  title: string;
+  requires_key: boolean;
+  key_configured: boolean;
+  ready: boolean;
+  passive_only: boolean;
+  description: string;
+  docs_url: string;
+}
+
+export interface OSINTQueryResult {
+  domain: string;
+  persisted_count: number;
+  rejected_out_of_scope: number;
+  providers: Array<{ provider: string; status: string; error?: string; in_scope: number; rejected: number }>;
+  results: Array<{ provider: string; asset_type: string; value: string; scope_status: string }>;
+  notice: string;
+}
+
+export interface JSAnalysisResult {
+  files_analyzed: number;
+  endpoints: string[];
+  websockets: string[];
+  graphql_operations: string[];
+  sourcemaps: Array<{ file: string; reference: string }>;
+  internal_hosts: string[];
+  secret_candidates: Array<{ file: string; line: number; kind: string; severity: string; preview_redacted: string; status: string }>;
+  persisted_assets: number;
+  created_candidate_findings: number;
+  notice: string;
+}
+
+export interface HARAuditResult {
+  entries_audited: number;
+  issue_count: number;
+  issues: Array<{ kind: string; severity: string; title: string; url: string; detail: string; status: string }>;
+  created_candidate_findings: number;
+  notice: string;
+}
+
+export interface TechFingerprintResult {
+  technologies: Array<{ name: string; category: string; version: string; signals: string[] }>;
+  count: number;
+  persisted_assets: number;
+}
+
+export interface AuthCompareResult {
+  method: string;
+  url_redacted: string;
+  canonical_host: string;
+  results: Array<{ label: string; status_code: number; content_length: number; headers_redacted: Record<string, string>; body_preview_redacted: string }>;
+  comparisons: Array<{
+    baseline: string;
+    compared: string;
+    status_same: boolean;
+    baseline_status: number;
+    compared_status: number;
+    length_delta_bytes: number;
+    body_similarity: number;
+    review_signal: string;
+  }>;
+  evidence_id?: string | null;
+  notice: string;
+}
+
+export interface SurfaceGraphResult {
+  program_id: string;
+  nodes: Array<{ id: string; kind: string; label: string; meta: Record<string, unknown> }>;
+  edges: Array<{ source: string; target: string; relation: string }>;
+  summary: { total_nodes: number; total_edges: number; by_kind: Record<string, number> };
+}
+
+export interface CVEMatchResult {
+  components_evaluated: number;
+  catalog_size: number;
+  match_count: number;
+  kev_count: number;
+  hypotheses: Array<{
+    cve: string;
+    package: string;
+    detected_version: string;
+    fixed_version: string;
+    severity: string;
+    cisa_kev: boolean;
+    source: string;
+    summary: string;
+    status: string;
+  }>;
+  notice: string;
+}
+
+export interface EgressStatus {
+  platform: string;
+  configured_backend: string;
+  active_allowed: boolean;
+  enforcement: string;
+  reason: string;
+  supported_backends: string[];
+}
+
 export interface ToolStatus {
   id: string;
   title: string;
@@ -388,6 +489,25 @@ class IPCClient {
 
     if (command === "storage.status") {
       return { configured: false, encrypted: false, sqlcipher_available: false, keyring_available: false } as unknown as T;
+    }
+
+    if (command === "osint.providers") {
+      return [] as unknown as T;
+    }
+
+    if (command === "egress.status") {
+      return {
+        platform: "browser_preview",
+        configured_backend: "none",
+        active_allowed: false,
+        enforcement: "unavailable",
+        reason: "Browser preview has no local engine process.",
+        supported_backends: ["systemd (Linux)", "windows_firewall (Windows Admin)", "local_lab (Loopback/RFC1918 only)"],
+      } as unknown as T;
+    }
+
+    if (command === "graph.surface") {
+      return { program_id: payload.program_id || "", nodes: [], edges: [], summary: { total_nodes: 0, total_edges: 0, by_kind: {} } } as unknown as T;
     }
 
     throw new Error(`Command "${command}" is unavailable in browser preview. Run Local Full Mode or the Tauri desktop app to use the engine.`);

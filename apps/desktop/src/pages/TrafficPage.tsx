@@ -1,6 +1,6 @@
 import React, { useMemo, useRef, useState } from "react";
-import { Database, FileUp, ShieldCheck } from "lucide-react";
-import { Program, ipc } from "../services/ipc";
+import { Cpu, Database, FileCode2, FileUp, ShieldAlert, ShieldCheck } from "lucide-react";
+import { HARAuditResult, JSAnalysisResult, Program, TechFingerprintResult, ipc } from "../services/ipc";
 import { analyzeApiIntelligence } from "../services/apiIntelligence";
 
 interface TrafficPageProps { program?: Program; onRefreshData?: () => void; }
@@ -66,6 +66,21 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
   const [message, setMessage] = useState("No file imported. HAR and OpenAPI JSON are parsed locally.");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+
+  // Passive HAR Audit & Tech Fingerprinting
+  const [harAudit, setHarAudit] = useState<HARAuditResult | null>(null);
+  const [techResult, setTechResult] = useState<TechFingerprintResult | null>(null);
+
+  // Offline JS & Source-Map Analyzer
+  const jsRef = useRef<HTMLInputElement>(null);
+  const [jsResult, setJsResult] = useState<JSAnalysisResult | null>(null);
+  const [jsBusy, setJsBusy] = useState(false);
+
+  // Multi-Format Importer (Burp XML, ZAP, Postman, GraphQL, Nmap XML, CSV, JSONL)
+  const multiRef = useRef<HTMLInputElement>(null);
+  const [multiFormat, setMultiFormat] = useState("burp_xml");
+  const [multiBusy, setMultiBusy] = useState(false);
+  const [multiNotice, setMultiNotice] = useState("");
   const active = useMemo(() => rows.find((x) => x.id === selected) || rows[0], [rows, selected]);
   const spec = documents.find((file) => file.kind === "openapi")?.document;
   const har = documents.find((file) => file.kind === "har")?.document;
@@ -132,6 +147,87 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
     }
   };
 
+  const runHarPassiveAudit = async (createCandidates: boolean) => {
+    const harDoc = documents.find((d) => d.kind === "har");
+    if (!harDoc) return;
+    setError("");
+    try {
+      const res = await ipc.sendCommand<HARAuditResult>("analysis.har_audit", {
+        program_id: program?.id,
+        content: harDoc.rawText,
+        create_candidates: createCandidates,
+      });
+      setHarAudit(res);
+      if (createCandidates) onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Passive HAR audit failed.");
+    }
+  };
+
+  const runTechFingerprint = async () => {
+    const harDoc = documents.find((d) => d.kind === "har");
+    if (!harDoc) return;
+    setError("");
+    try {
+      const res = await ipc.sendCommand<TechFingerprintResult>("analysis.tech_fingerprint", {
+        program_id: program?.id,
+        content: harDoc.rawText,
+        persist: Boolean(program?.id),
+      });
+      setTechResult(res);
+      onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Technology fingerprinting failed.");
+    }
+  };
+
+  const runJsAnalyzer = async (files: FileList | null) => {
+    if (!files?.length) return;
+    setJsBusy(true);
+    setError("");
+    try {
+      const payloadFiles: Array<{ name: string; content: string }> = [];
+      for (const f of Array.from(files).slice(0, 20)) {
+        payloadFiles.push({ name: f.name, content: await f.text() });
+      }
+      const res = await ipc.sendCommand<JSAnalysisResult>("analysis.js_offline", {
+        program_id: program?.id,
+        files: payloadFiles,
+        persist_assets: Boolean(program?.id),
+        create_candidates: Boolean(program?.id),
+      });
+      setJsResult(res);
+      onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Offline JS analysis failed.");
+    } finally {
+      setJsBusy(false);
+    }
+  };
+
+  const runMultiImport = async (files: FileList | null) => {
+    if (!files?.length || !program?.id) return;
+    setMultiBusy(true);
+    setError("");
+    setMultiNotice("");
+    try {
+      const file = files[0];
+      const content = await file.text();
+      const res = await ipc.sendCommand<{ format: string; persisted_assets: number; in_scope: number; out_of_scope: number }>("imports.multi", {
+        program_id: program.id,
+        format: multiFormat,
+        filename: file.name,
+        content,
+      });
+      setMultiNotice(`Imported ${file.name} (${res.format}): ${res.persisted_assets} assets persisted (${res.in_scope} in-scope, ${res.out_of_scope} out-of-scope).`);
+      onRefreshData?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Multi-format import failed.");
+    } finally {
+      setMultiBusy(false);
+    }
+  };
+
   return <div className="page-body">
     <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem", gap: "1rem" }}>
       <div><h2 style={{ fontSize: "1.4rem", fontWeight: 700 }}>Traffic &amp; API Explorer</h2><p style={{ color: "var(--text-secondary)", fontSize: ".85rem" }}>Inspect imported HAR/OpenAPI data{program ? " for " + program.name : ""}. No live requests are sent.</p></div>
@@ -139,9 +235,21 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
         <input ref={ref} type="file" accept=".har,.json,application/json" multiple hidden onChange={(e) => { void load(e.target.files); e.currentTarget.value = ""; }} />
         <button className="btn btn-secondary" onClick={() => ref.current?.click()}><FileUp size={16} /> Import HAR / OpenAPI</button>
         {documents.length > 0 && (
-          <button className="btn btn-primary" onClick={() => void persistToDatabase()} disabled={!program || saving}>
-            <Database size={16} /> {saving ? "Saving…" : "Save to Workspace DB"}
-          </button>
+          <>
+            <button className="btn btn-primary" onClick={() => void persistToDatabase()} disabled={!program || saving}>
+              <Database size={16} /> {saving ? "Saving…" : "Save to Workspace DB"}
+            </button>
+            {documents.some((d) => d.kind === "har") && (
+              <>
+                <button className="btn btn-secondary" onClick={() => void runHarPassiveAudit(false)}>
+                  <ShieldAlert size={15} /> Passive Audit
+                </button>
+                <button className="btn btn-secondary" onClick={() => void runTechFingerprint()}>
+                  <Cpu size={15} /> Tech Fingerprint
+                </button>
+              </>
+            )}
+          </>
         )}
       </div>
     </div>
@@ -164,5 +272,96 @@ export const TrafficPage: React.FC<TrafficPageProps> = ({ program, onRefreshData
       <div className="table-container"><table className="data-table"><thead><tr><th>Method</th><th>URL / Path</th><th>Status</th><th>Time</th></tr></thead><tbody>{rows.map((x) => <tr key={x.id} onClick={() => setSelected(x.id)} style={{ cursor: "pointer", background: active?.id === x.id ? "var(--bg-surface)" : undefined }}><td>{x.method}</td><td style={{ fontFamily: "var(--font-mono)", fontSize: ".78rem", wordBreak: "break-all" }}>{x.url}</td><td>{x.status}</td><td>{x.duration}</td></tr>)}</tbody></table></div>
       {active && <div className="card"><strong>Imported Evidence</strong><span className="badge badge-in-scope">Secrets redacted</span><label className="form-label">Request Headers</label><pre className="code-panel">{JSON.stringify(active.headers, null, 2)}</pre><label className="form-label">Response / Operation Details</label><pre className="code-panel">{active.responseBody || "(empty)"}</pre></div>}
     </div>}
+
+    {harAudit && (
+      <section className="card" style={{ marginTop: "1.25rem" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <strong>Passive HAR Security Audit ({harAudit.issue_count} candidate issues)</strong>
+          {program && harAudit.issue_count > 0 && (
+            <button className="btn btn-secondary" style={{ fontSize: ".78rem" }} onClick={() => void runHarPassiveAudit(true)}>
+              Save as Candidate Findings
+            </button>
+          )}
+        </div>
+        <p style={{ fontSize: ".8rem", color: "var(--text-secondary)", marginBottom: ".6rem" }}>{harAudit.notice}</p>
+        <div style={{ display: "grid", gap: ".4rem" }}>
+          {harAudit.issues.slice(0, 20).map((item, idx) => (
+            <div key={idx} style={{ fontSize: ".8rem", borderLeft: "3px solid var(--accent)", paddingLeft: ".6rem" }}>
+              <span className={`badge badge-${item.severity}`}>{item.severity}</span> <strong>{item.title}</strong> — <code>{item.url}</code>
+            </div>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {techResult && (
+      <section className="card" style={{ marginTop: "1.25rem" }}>
+        <strong>Offline Technology Fingerprint ({techResult.count} detected · {techResult.persisted_assets} persisted)</strong>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: ".5rem", marginTop: ".6rem" }}>
+          {techResult.technologies.map((t, idx) => (
+            <span key={idx} className="badge badge-in-scope">{t.name}{t.version ? ` ${t.version}` : ""} · {t.category}</span>
+          ))}
+        </div>
+      </section>
+    )}
+
+    <section style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: "1rem", marginTop: "1.25rem" }}>
+      <div className="card">
+        <div style={{ display: "flex", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <FileCode2 size={17} color="var(--accent)" />
+          <h3 style={{ fontSize: ".98rem", fontWeight: 600 }}>Offline JS &amp; Source-Map Analyzer</h3>
+        </div>
+        <p style={{ fontSize: ".8rem", color: "var(--text-secondary)", marginBottom: ".7rem" }}>
+          Extract hidden API routes, GraphQL operations, WebSocket URLs, source maps, and redacted secret candidates from local <code>.js</code>/<code>.map</code> files.
+        </p>
+        <input ref={jsRef} type="file" multiple accept=".js,.mjs,.cjs,.map,.json,.html" hidden onChange={(e) => { void runJsAnalyzer(e.target.files); e.currentTarget.value = ""; }} />
+        <button className="btn btn-secondary" onClick={() => jsRef.current?.click()} disabled={jsBusy}>
+          <FileUp size={14} /> {jsBusy ? "Analyzing…" : "Analyze Local JS / .map Files"}
+        </button>
+        {jsResult && (
+          <div style={{ marginTop: ".75rem", fontSize: ".78rem", display: "grid", gap: ".4rem" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: ".4rem" }}>
+              <span className="badge badge-unrated">{jsResult.endpoints.length} routes</span>
+              <span className="badge badge-unrated">{jsResult.graphql_operations.length} GraphQL ops</span>
+              <span className="badge badge-unrated">{jsResult.sourcemaps.length} sourcemaps</span>
+              <span className="badge badge-high">{jsResult.secret_candidates.length} secret candidates</span>
+            </div>
+            {jsResult.secret_candidates.length > 0 && (
+              <ul>
+                {jsResult.secret_candidates.slice(0, 8).map((s, i) => (
+                  <li key={i}><strong>{s.kind}</strong> ({s.file}:{s.line}) — <code>{s.preview_redacted}</code></li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div style={{ display: "flex", alignItems: "center", gap: ".5rem", marginBottom: ".5rem" }}>
+          <Database size={17} color="var(--border-focus)" />
+          <h3 style={{ fontSize: ".98rem", fontWeight: 600 }}>Multi-Format Importer</h3>
+        </div>
+        <p style={{ fontSize: ".8rem", color: "var(--text-secondary)", marginBottom: ".7rem" }}>
+          Import Burp Suite XML, OWASP ZAP JSON, Postman Collections, GraphQL Introspection, Nmap XML, CSV, or JSONL behind ScopeGuard.
+        </p>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: ".5rem", alignItems: "center" }}>
+          <select className="form-input" style={{ width: "180px" }} value={multiFormat} onChange={(e) => setMultiFormat(e.target.value)}>
+            <option value="burp_xml">Burp Suite XML</option>
+            <option value="zap_json">OWASP ZAP JSON</option>
+            <option value="postman">Postman Collection v2.1</option>
+            <option value="graphql">GraphQL Introspection</option>
+            <option value="nmap_xml">Nmap XML</option>
+            <option value="csv">CSV Assets</option>
+            <option value="jsonl">JSONL Records</option>
+          </select>
+          <input ref={multiRef} type="file" hidden onChange={(e) => { void runMultiImport(e.target.files); e.currentTarget.value = ""; }} />
+          <button className="btn btn-secondary" onClick={() => multiRef.current?.click()} disabled={!program || multiBusy}>
+            <FileUp size={14} /> {multiBusy ? "Importing…" : "Import File"}
+          </button>
+        </div>
+        {multiNotice && <div className="notice notice-success" style={{ marginTop: ".65rem" }}>{multiNotice}</div>}
+      </div>
+    </section>
   </div>;
 };

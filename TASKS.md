@@ -2,6 +2,19 @@
 
 > The coding agent must update this file based on actual repository state and test outcomes. Do not mark tasks DONE without evidence.
 
+## Stage 10 — Multi-Source OSINT, Offline Analyzers, Replay Lab, Surface Graph, Importers, CVE/KEV & Egress (2026-12-07)
+- [x] #1 Passive OSINT Aggregator (`engine/nextrace/osint/providers.py`): 9 passive providers (free: `crtsh`, `wayback`, `otx`, `hackertarget`; BYOK via `SecretStore`: `shodan`, `censys`, `securitytrails`, search-only `urlscan`, `virustotal`), all behind `ScopeGuard` with `AssetObservation(source_type="osint")`.
+- [x] #2 Offline JS & Source-Map Analyzer (`engine/nextrace/analysis/js_analyzer.py`): extracts hidden API routes, GraphQL ops, WebSocket URLs, `.map` references, internal hosts, and redacted secret candidates offline.
+- [x] #3 Passive HAR Security Auditor (`engine/nextrace/analysis/har_auditor.py`): checks HSTS/CSP/XCTO, permissive CORS, insecure `Set-Cookie` flags, version disclosure, and stack-trace/SQL error leakage without replaying requests.
+- [x] #4 Offline Technology Fingerprinter (`engine/nextrace/analysis/tech_fingerprint.py`) + `TestPlanner` integration for `AssetType.TECHNOLOGY`.
+- [x] #5 Scoped Request Replay & Auth Matrix Lab (`engine/nextrace/http/replay_lab.py`): DNS-pinned, redirect-validated `HardenedHttpClient` multi-identity comparison with status/length/JSON diff and redacted Evidence saving.
+- [x] #6 Interactive Attack Surface Graph (`engine/nextrace/analysis/surface_graph.py` + SVG Graph toggle in `AssetsPage.tsx`).
+- [x] #7 Multi-Format Importers (`engine/nextrace/http/multi_importer.py`): XXE-safe Burp XML, OWASP ZAP JSON, Postman v2.1, GraphQL Introspection, Nmap XML, CSV, and JSONL behind `ScopeGuard`.
+- [x] #8 Local CVE / SBOM / CISA KEV Matcher (`engine/nextrace/analysis/cve_matcher.py`): correlates fingerprinted tech and `package.json` / `requirements.txt` / CycloneDX `SBOM.json` against curated local advisories & KEV.
+- [x] #9 Opt-in `LocalLabEgressBackend` (loopback/RFC1918 only; refuses public IPs) & `WindowsFirewallEgressBackend` in `engine/nextrace/security/egress.py` plus `egress.status` IPC/UI visibility.
+- [x] Wire all 11 new IPC commands into `dispatcher.py` and surface them across `CoverageReconPage`, `TrafficPage`, `AssetsPage`, `TestPlannerPage`, and `ToolchainPage`.
+- [x] Verify: Engine Ruff passed; Engine Pytest `156 passed, 2 skipped` (`test_stage10_capabilities.py` added); Desktop `npx tsc --noEmit` & `npm run build` passed.
+
 ## Stage 9 — Cross-platform fixes & full IPC/UI integration (2026-12-07)
 - [x] Fix Windows SHA-256 line-ending integrity bug in `EvidenceRepository.create_text_evidence` (`write_bytes` + LF normalization); `test_scanner_match_is_persisted_as_unverified_candidate` now passes on Windows.
 - [x] Fix 3 root Ruff `I001` import-sorting lint errors across `src/` and `tests/`.

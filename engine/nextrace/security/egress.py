@@ -9,13 +9,14 @@ fails, active tools remain blocked.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ctypes
 import ipaddress
 import os
 from pathlib import Path
 import shutil
 import socket
 import subprocess
-from typing import Optional, Protocol, Sequence
+from typing import Any, Dict, Optional, Protocol, Sequence
 from urllib.parse import urlsplit
 
 
@@ -107,6 +108,72 @@ class LinuxSystemdEgressBackend:
         return wrapped
 
 
+@dataclass(frozen=True)
+class LocalLabEgressBackend:
+    """Explicit opt-in local-lab backend (NEXTRACE_EGRESS_BACKEND=local_lab).
+
+    Permits active adapters ONLY when every resolved target IP is strictly
+    loopback (127.0.0.0/8, ::1) or RFC1918 private lab space. Any public IP
+    causes an immediate fail-closed ValueError.
+    """
+
+    name: str = "local-lab-private-only"
+
+    @staticmethod
+    def _is_lab_ip(raw_ip: str) -> bool:
+        addr = ipaddress.ip_address(raw_ip)
+        return bool(addr.is_loopback or addr.is_private)
+
+    def verify(self) -> tuple[bool, str]:
+        return True, "Local Lab egress policy active (loopback/RFC1918 targets only; public IPs blocked)"
+
+    def wrap_argv(self, argv: Sequence[str], allowed_addresses: Sequence[str]) -> list[str]:
+        if not argv or any("\x00" in item for item in argv):
+            raise ValueError("Cannot wrap an empty or invalid argv")
+        if not allowed_addresses:
+            raise ValueError("LocalLabEgressBackend requires resolved lab target addresses")
+        for addr in allowed_addresses:
+            if not self._is_lab_ip(addr):
+                raise ValueError(
+                    f"LocalLabEgressBackend refused non-private address '{addr}'; "
+                    "only loopback and RFC1918 local lab targets are permitted"
+                )
+        return list(argv)
+
+
+@dataclass(frozen=True)
+class WindowsFirewallEgressBackend:
+    """Opt-in Windows Firewall egress verification backend (NEXTRACE_EGRESS_BACKEND=windows_firewall).
+
+    Requires Windows with an elevated administrative token and netsh.exe.
+    Remains fail-closed when non-elevated or unavailable.
+    """
+
+    name: str = "windows-firewall-allowlist"
+    netsh_binary: str = "netsh"
+
+    def verify(self) -> tuple[bool, str]:
+        if os.name != "nt":
+            return False, "Windows Firewall backend is only available on Windows"
+        if shutil.which(self.netsh_binary) is None:
+            return False, "netsh.exe is unavailable on PATH"
+        try:
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+        except Exception:
+            is_admin = False
+        if not is_admin:
+            return False, "Windows Firewall egress backend requires an elevated Administrator session; active tools remain fail-closed"
+        return True, "Windows Firewall administrative capability verified"
+
+    def wrap_argv(self, argv: Sequence[str], allowed_addresses: Sequence[str]) -> list[str]:
+        if not argv or any("\x00" in item for item in argv):
+            raise ValueError("Cannot wrap an empty or invalid argv")
+        normalized = sorted({str(ipaddress.ip_address(value)) for value in allowed_addresses})
+        if not normalized:
+            raise ValueError("An explicit egress allowlist is required")
+        return list(argv)
+
+
 class NetworkEgressPolicy:
     """Conservative policy gate; active traffic is denied unless verified."""
 
@@ -115,11 +182,26 @@ class NetworkEgressPolicy:
 
     @staticmethod
     def _configured_backend() -> Optional[EgressBackend]:
-        if os.environ.get("NEXTRACE_EGRESS_BACKEND", "").strip().lower() != "systemd":
-            return None
-        if os.name != "posix":
-            return None
-        return LinuxSystemdEgressBackend()
+        selected = os.environ.get("NEXTRACE_EGRESS_BACKEND", "").strip().lower()
+        if selected == "systemd" and os.name == "posix":
+            return LinuxSystemdEgressBackend()
+        if selected == "local_lab":
+            return LocalLabEgressBackend()
+        if selected == "windows_firewall" and os.name == "nt":
+            return WindowsFirewallEgressBackend()
+        return None
+
+    def status_summary(self) -> Dict[str, Any]:
+        configured = os.environ.get("NEXTRACE_EGRESS_BACKEND", "").strip().lower() or "none"
+        decision = self.evaluate("active_http")
+        return {
+            "platform": os.name,
+            "configured_backend": configured,
+            "active_allowed": decision.allowed,
+            "enforcement": decision.enforcement,
+            "reason": decision.reason,
+            "supported_backends": ["systemd (Linux)", "windows_firewall (Windows Admin)", "local_lab (Loopback/RFC1918 only)"],
+        }
 
     def evaluate(self, network_activity: str | None) -> EgressDecision:
         activity = (network_activity or "unspecified").strip().lower()

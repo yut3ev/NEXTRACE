@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Cloud, Download, FileCode2, Link2, RefreshCw, ShieldCheck, WandSparkles } from "lucide-react";
-import { EvidenceSummary, Finding, Program, ScopeRule, StandardsChecklistItem, ipc } from "../services/ipc";
+import { CheckCircle2, Cloud, Download, FileCode2, Globe2, Link2, RefreshCw, ShieldAlert, ShieldCheck, WandSparkles } from "lucide-react";
+import { CVEMatchResult, EvidenceSummary, Finding, OSINTProvider, OSINTQueryResult, Program, ScopeRule, StandardsChecklistItem, ipc } from "../services/ipc";
 
 type CloudCandidate = { provider: string; resource_type: string; name: string; status: "candidate"; verified: false; source_pattern: string };
 type CoverageResponse = { items: StandardsChecklistItem[]; summary: { untested: number; "tested-but-uncovered": number; covered: number; total: number } };
@@ -24,6 +24,18 @@ export const CoverageReconPage: React.FC<Props> = ({ program, findings }) => {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
+  // Passive OSINT Aggregator (#1)
+  const [osintProviders, setOsintProviders] = useState<OSINTProvider[]>([]);
+  const [selectedProviders, setSelectedProviders] = useState<string[]>(["crtsh", "wayback"]);
+  const [osintResult, setOsintResult] = useState<OSINTQueryResult | null>(null);
+  const [osintKeyProvider, setOsintKeyProvider] = useState("shodan");
+  const [osintKeyValue, setOsintKeyValue] = useState("");
+
+  // Local CVE / SBOM / KEV Matcher (#8)
+  const [cveManifestType, setCveManifestType] = useState("package_json");
+  const [cveManifestText, setCveManifestText] = useState("");
+  const [cveResult, setCveResult] = useState<CVEMatchResult | null>(null);
+
   const allowedDomains = useMemo(() => scopeRules
     .filter((rule) => rule.rule_type === "include" && rule.matcher_type === "domain")
     .map((rule) => rule.pattern.replace(/^\*\./, "").trim().toLowerCase())
@@ -46,7 +58,64 @@ export const CoverageReconPage: React.FC<Props> = ({ program, findings }) => {
     } finally { setLoading(false); }
   };
 
-  useEffect(() => { void reload(); }, [program?.id]);
+  useEffect(() => {
+    void reload();
+    ipc.sendCommand<OSINTProvider[]>("osint.providers")
+      .then((list) => setOsintProviders(Array.isArray(list) ? list : []))
+      .catch(() => setOsintProviders([]));
+  }, [program?.id]);
+
+  const toggleProvider = (pid: string) => {
+    setSelectedProviders((prev) => (prev.includes(pid) ? prev.filter((x) => x !== pid) : [...prev, pid]));
+  };
+
+  const saveOsintKey = async (clear = false) => {
+    setBusy("osint_key"); setError(""); setNotice("");
+    try {
+      await ipc.sendCommand("osint.configure_key", {
+        provider_id: osintKeyProvider,
+        ...(clear ? { clear: true } : { api_key: osintKeyValue.trim() }),
+      });
+      setOsintKeyValue("");
+      const updated = await ipc.sendCommand<OSINTProvider[]>("osint.providers");
+      setOsintProviders(updated);
+      setNotice(clear ? `Removed API key for ${osintKeyProvider}.` : `Stored API key for ${osintKeyProvider} in local SecretStore.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update OSINT provider key.");
+    } finally { setBusy(""); }
+  };
+
+  const runOsintQuery = async () => {
+    if (!program || !domain || !selectedProviders.length) return;
+    setBusy("osint"); setError(""); setNotice(""); setOsintResult(null);
+    try {
+      const res = await ipc.sendCommand<OSINTQueryResult>("osint.query", {
+        program_id: program.id,
+        domain,
+        providers: selectedProviders,
+        persist: true,
+      });
+      setOsintResult(res);
+      setNotice(`Passive OSINT finished: ${res.persisted_count} in-scope asset observations persisted, ${res.rejected_out_of_scope} out-of-scope rejected.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Passive OSINT query failed.");
+    } finally { setBusy(""); }
+  };
+
+  const runCveMatcher = async () => {
+    if (!program) return;
+    setBusy("cve"); setError(""); setNotice(""); setCveResult(null);
+    try {
+      const res = await ipc.sendCommand<CVEMatchResult>("intel.match_cves", {
+        program_id: program.id,
+        ...(cveManifestText.trim() ? { manifest_type: cveManifestType, manifest_content: cveManifestText } : {}),
+      });
+      setCveResult(res);
+      setNotice(`Evaluated ${res.components_evaluated} components against ${res.catalog_size} local advisories: ${res.match_count} hypotheses (${res.kev_count} CISA KEV).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Local CVE/KEV correlation failed.");
+    } finally { setBusy(""); }
+  };
 
   const setControlStatus = async (item: StandardsChecklistItem, status: "tested" | "untested") => {
     if (!program) return;
@@ -177,6 +246,71 @@ export const CoverageReconPage: React.FC<Props> = ({ program, findings }) => {
         {words.length > 0 && <div className="wordlist-results"><div><b>{words.length} unique suggestions</b><button className="btn btn-secondary" onClick={downloadWords}><Download size={14}/> Download</button></div><pre>{words.slice(0, 120).join("\n")}{words.length > 120 ? `\n… ${words.length - 120} more` : ""}</pre></div>}
       </article>
     </section>
+
+    <section className="recon-tools-grid" style={{ marginTop: "1.25rem" }}>
+      <article className="card recon-tool-card">
+        <div className="coverage-panel-title"><div><span className="section-kicker">PASSIVE OSINT AGGREGATOR</span><h3><Globe2 size={18}/> Multi-Source Passive OSINT</h3></div></div>
+        <p className="feature-caption">Queries passive index APIs only (crt.sh, Wayback, OTX, HackerTarget, plus optional BYOK Shodan, Censys, SecurityTrails, URLScan search-only, VirusTotal). Every result is validated by ScopeGuard.</p>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: ".45rem", margin: ".5rem 0" }}>
+          {osintProviders.map((p) => (
+            <label key={p.id} style={{ display: "inline-flex", alignItems: "center", gap: ".3rem", fontSize: ".76rem", padding: "3px 8px", border: "1px solid var(--border)", borderRadius: "6px", cursor: "pointer" }}>
+              <input type="checkbox" checked={selectedProviders.includes(p.id)} onChange={() => toggleProvider(p.id)} disabled={!p.ready} />
+              {p.id}{p.requires_key ? (p.key_configured ? " (key ✓)" : " (BYOK)") : ""}
+            </label>
+          ))}
+        </div>
+        <button className="btn btn-primary" onClick={() => void runOsintQuery()} disabled={!program || !domain || !selectedProviders.length || busy === "osint"}>
+          {busy === "osint" ? "Querying passive indexes…" : "Run Passive OSINT Query"}
+        </button>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: ".4rem", marginTop: ".75rem", paddingTop: ".6rem", borderTop: "1px solid var(--border)" }}>
+          <select className="form-input" style={{ width: "135px" }} value={osintKeyProvider} onChange={(e) => setOsintKeyProvider(e.target.value)}>
+            <option value="shodan">shodan</option>
+            <option value="censys">censys</option>
+            <option value="securitytrails">securitytrails</option>
+            <option value="urlscan">urlscan</option>
+            <option value="virustotal">virustotal</option>
+            <option value="otx">otx</option>
+          </select>
+          <input type="password" className="form-input" style={{ flex: "1 1 130px" }} placeholder="BYOK API key" value={osintKeyValue} onChange={(e) => setOsintKeyValue(e.target.value)} />
+          <button className="btn btn-secondary" onClick={() => void saveOsintKey(false)} disabled={!osintKeyValue.trim() || busy === "osint_key"}>Save Key</button>
+        </div>
+        {osintResult && (
+          <div style={{ marginTop: ".7rem", fontSize: ".78rem" }}>
+            <strong>{osintResult.persisted_count} in-scope persisted</strong> · {osintResult.rejected_out_of_scope} out-of-scope rejected
+            <ul style={{ marginTop: ".35rem" }}>
+              {osintResult.providers.map((pr, idx) => (
+                <li key={idx}><code>{pr.provider}</code>: {pr.status === "ok" ? `${pr.in_scope} in-scope, ${pr.rejected} rejected` : pr.error}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </article>
+
+      <article className="card recon-tool-card">
+        <div className="coverage-panel-title"><div><span className="section-kicker">OFFLINE VULNERABILITY INTEL</span><h3><ShieldAlert size={18}/> Local CVE / SBOM / KEV Matcher</h3></div></div>
+        <p className="feature-caption">Matches fingerprinted program technologies and optional pasted <code>package.json</code>, <code>requirements.txt</code>, or CycloneDX <code>SBOM.json</code> against the local CVE &amp; CISA KEV catalog.</p>
+        <select className="form-input" value={cveManifestType} onChange={(e) => setCveManifestType(e.target.value)}>
+          <option value="package_json">package.json</option>
+          <option value="requirements_txt">requirements.txt</option>
+          <option value="sbom_json">CycloneDX SBOM.json</option>
+        </select>
+        <textarea className="form-input" rows={4} placeholder="Optional: paste package.json / requirements.txt / SBOM.json (or leave empty to check fingerprinted program technologies)" value={cveManifestText} onChange={(e) => setCveManifestText(e.target.value)} />
+        <button className="btn btn-primary" onClick={() => void runCveMatcher()} disabled={!program || busy === "cve"}>
+          {busy === "cve" ? "Correlating locally…" : "Match Local CVEs & KEV"}
+        </button>
+        {cveResult && (
+          <div style={{ marginTop: ".7rem", fontSize: ".78rem", display: "grid", gap: ".35rem" }}>
+            <div><strong>{cveResult.match_count} hypotheses</strong> ({cveResult.kev_count} CISA KEV) from {cveResult.components_evaluated} components</div>
+            {cveResult.hypotheses.map((h, i) => (
+              <div key={i} style={{ borderLeft: "3px solid var(--accent)", paddingLeft: ".5rem" }}>
+                <span className={`badge badge-${h.severity}`}>{h.severity}</span> {h.cisa_kev && <span className="badge badge-critical">KEV</span>} <strong>{h.cve}</strong> ({h.package} {h.detected_version} &lt; {h.fixed_version}) — {h.summary}
+              </div>
+            ))}
+          </div>
+        )}
+      </article>
+    </section>
+
     <p className="coverage-footnote"><CheckCircle2 size={13}/> Coverage values are calculated from local records. Cloud results and generated words remain suggestions until independently reviewed.</p>
   </div>;
 };

@@ -8,6 +8,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 from nextrace.ai.consent_pipeline import ConsentPipeline
 from nextrace.ai.gemini_provider import GeminiProvider
+from nextrace.analysis.cve_matcher import match_local_cves
+from nextrace.analysis.har_auditor import audit_har_passive
+from nextrace.analysis.js_analyzer import analyze_js_bundles
+from nextrace.analysis.surface_graph import build_attack_surface_graph
+from nextrace.analysis.tech_fingerprint import fingerprint_from_har
 from nextrace.domain.diff import calculate_asset_diff
 from nextrace.domain.enums import (
     AnalysisType,
@@ -24,13 +29,18 @@ from nextrace.domain.enums import (
 from nextrace.domain.models import AuditEvent, Finding, Job, JobEvent, Program, ScopeRule
 from nextrace.findings.dedup import DuplicateDetector
 from nextrace.findings.taxonomy import finding_taxonomy
+from nextrace.http.client import ScopeDenialError
 from nextrace.http.har_importer import HarImportError, HarImporter, MAX_HAR_INLINE_BYTES
+from nextrace.http.multi_importer import MultiFormatImporter, MultiImportError
 from nextrace.http.openapi_importer import MAX_OPENAPI_INLINE_BYTES, OpenAPIImportError, OpenAPIImporter
+from nextrace.http.replay_lab import ScopedReplayLab
 from nextrace.ipc.protocol import IPCError, IPCRequest, IPCResponse
 from nextrace.jobs.orchestrator import JobOrchestrator
+from nextrace.osint.providers import OSINTAggregator
 from nextrace.planning.test_planner import TestPlanner, planned_test_to_dict
 from nextrace.reporting.generator import ReportGenerator
 from nextrace.scope.guard import ScopeGuard
+from nextrace.security.egress import NetworkEgressPolicy
 from nextrace.security.redaction import RedactionEngine
 from nextrace.security.secrets import SecretStore
 from nextrace.standards.repository import StandardsChecklistRepository, StandardsValidationError
@@ -109,6 +119,17 @@ class CommandDispatcher:
             "assets.diff": self._cmd_assets_diff,
             "imports.har": self._cmd_imports_har,
             "imports.openapi": self._cmd_imports_openapi,
+            "imports.multi": self._cmd_imports_multi,
+            "osint.providers": self._cmd_osint_providers,
+            "osint.configure_key": self._cmd_osint_configure_key,
+            "osint.query": self._cmd_osint_query,
+            "analysis.js_offline": self._cmd_analysis_js_offline,
+            "analysis.har_audit": self._cmd_analysis_har_audit,
+            "analysis.tech_fingerprint": self._cmd_analysis_tech_fingerprint,
+            "lab.auth_compare": self._cmd_lab_auth_compare,
+            "graph.surface": self._cmd_graph_surface,
+            "intel.match_cves": self._cmd_intel_match_cves,
+            "egress.status": self._cmd_egress_status,
             "planner.plan": self._cmd_planner_plan,
             "jobs.list": self._cmd_jobs_list,
             "jobs.preflight": self._cmd_jobs_preflight,
@@ -1252,3 +1273,193 @@ class CommandDispatcher:
             f"Completed consent-gated AI analysis ({analysis_type.value}) with {len(available_ids)} evidence refs",
         )
         return output.model_dump()
+
+    # Stage 10 — Multi-Source OSINT, Offline Analyzers, Replay Lab, Surface Graph, Multi-Importers, CVE/KEV, Egress
+    def _cmd_osint_providers(self, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        store = self._get_secret_store() if (self._secret_store is not None or self.database is not None) else None
+        return OSINTAggregator(self.asset_repo, secret_store=store).list_providers()
+
+    def _cmd_osint_configure_key(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        provider_id = payload.get("provider_id")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "provider_id is required")
+        store = self._get_secret_store()
+        agg = OSINTAggregator(self.asset_repo, secret_store=store)
+        try:
+            return agg.configure_key(
+                provider_id.strip().lower(),
+                api_key=payload.get("api_key"),
+                clear=bool(payload.get("clear", False)),
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
+    def _cmd_osint_query(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        domain = payload.get("domain")
+        providers = payload.get("providers") or []
+        guard = self._require_scoped_domain(program_id, domain)
+        if not isinstance(providers, list) or not 1 <= len(providers) <= 9:
+            raise IPCError("INVALID_ARGUMENTS", "providers must be a non-empty list of provider IDs")
+        store = self._get_secret_store() if (self._secret_store is not None or self.database is not None) else None
+        agg = OSINTAggregator(self.asset_repo, secret_store=store)
+        try:
+            result = agg.query(
+                program_id=str(program_id),
+                domain=str(domain).strip().lower(),
+                scope_guard=guard,
+                provider_ids=providers,
+                persist=bool(payload.get("persist", True)),
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+        self._safe_audit(
+            AuditEventType.ASSET_DISCOVERED,
+            "program",
+            str(program_id),
+            f"Passive OSINT query on {domain} across {len(providers)} provider(s): {result['persisted_count']} persisted, {result['rejected_out_of_scope']} out-of-scope rejected",
+        )
+        return result
+
+    def _cmd_analysis_js_offline(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        files = payload.get("files")
+        persist_assets = bool(payload.get("persist_assets", False))
+        create_candidates = bool(payload.get("create_candidates", False))
+        ev_repo = self._get_evidence_repo() if create_candidates else None
+        try:
+            return analyze_js_bundles(
+                files=files,
+                program_id=str(program_id) if program_id else None,
+                asset_repo=self.asset_repo if persist_assets else None,
+                finding_repo=self.finding_repo if create_candidates else None,
+                evidence_repo=ev_repo,
+                persist_assets=persist_assets,
+                create_candidates=create_candidates,
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
+    def _cmd_analysis_har_audit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        content = payload.get("content")
+        create_candidates = bool(payload.get("create_candidates", False))
+        ev_repo = self._get_evidence_repo() if create_candidates else None
+        try:
+            return audit_har_passive(
+                har_content=content,
+                program_id=str(program_id) if program_id else None,
+                finding_repo=self.finding_repo if create_candidates else None,
+                evidence_repo=ev_repo,
+                create_candidates=create_candidates,
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
+    def _cmd_analysis_tech_fingerprint(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if program_id is not None and self.program_repo.get(str(program_id)) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        content = payload.get("content")
+        persist = bool(payload.get("persist", True))
+        try:
+            return fingerprint_from_har(
+                har_content=str(content or ""),
+                program_id=str(program_id) if program_id else None,
+                asset_repo=self.asset_repo if (persist and program_id) else None,
+                persist=persist and bool(program_id),
+            )
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
+    def _cmd_lab_auth_compare(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        rules = self.scope_repo.list_by_program(program_id)
+        guard = ScopeGuard(rules)
+        save_evidence = bool(payload.get("save_evidence", False))
+        allow_private = bool(payload.get("allow_private_networks", False))
+        ev_repo = self._get_evidence_repo() if save_evidence else None
+        lab = ScopedReplayLab(guard, evidence_repo=ev_repo, allow_private_networks=allow_private)
+        try:
+            result = lab.compare_identities(
+                program_id=program_id,
+                url=str(payload.get("url") or ""),
+                method=str(payload.get("method") or "GET"),
+                identities=payload.get("identities") or [],
+                body=payload.get("body"),
+                save_evidence=save_evidence,
+            )
+        except ScopeDenialError as err:
+            raise IPCError("SCOPE_DENIED", str(err)) from err
+        except ValueError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+        except Exception as err:
+            raise IPCError("REPLAY_FAILED", RedactionEngine().redact_text(str(err))) from err
+        return result
+
+    def _cmd_graph_surface(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        program = self.program_repo.get(program_id)
+        if program is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        assets = self.asset_repo.list_by_program(program_id)
+        findings = self.finding_repo.list_by_program(program_id)
+        evidence_items = self._get_evidence_repo().list_by_program(program_id) if (self.database is not None or self.evidence_repo is not None) else []
+        return build_attack_surface_graph(program, assets, findings, evidence_items)
+
+    def _cmd_imports_multi(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        fmt = str(payload.get("format") or "")
+        filename = str(payload.get("filename") or "import").strip()[:120]
+        content = payload.get("content")
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise IPCError("INVALID_ARGUMENTS", "program_id is required")
+        if self.program_repo.get(program_id) is None:
+            raise IPCError("NOT_FOUND", "Program does not exist")
+        rules = self.scope_repo.list_by_program(program_id)
+        guard = ScopeGuard(rules)
+        importer = MultiFormatImporter(self.asset_repo)
+        try:
+            result = importer.import_content(fmt, str(content or ""), program_id, guard, filename=filename)
+        except MultiImportError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+        self._safe_audit(
+            AuditEventType.ASSET_DISCOVERED,
+            "program",
+            program_id,
+            f"Multi-format import ({result['format']} '{filename}'): {result['persisted_assets']} assets ({result['in_scope']} in-scope)",
+        )
+        return result
+
+    def _cmd_intel_match_cves(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        assets = []
+        if program_id:
+            if self.program_repo.get(str(program_id)) is None:
+                raise IPCError("NOT_FOUND", "Program does not exist")
+            assets = self.asset_repo.list_by_program(str(program_id))
+        manifest_type = payload.get("manifest_type")
+        manifest_content = payload.get("manifest_content")
+        custom_advisories = payload.get("custom_advisories")
+        try:
+            return match_local_cves(
+                assets=assets,
+                manifest_type=str(manifest_type) if manifest_type else None,
+                manifest_content=str(manifest_content) if manifest_content else None,
+                custom_advisories=custom_advisories if isinstance(custom_advisories, list) else None,
+            )
+        except (ValueError, Exception) as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
+    def _cmd_egress_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return NetworkEgressPolicy().status_summary()

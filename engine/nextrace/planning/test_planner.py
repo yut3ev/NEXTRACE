@@ -118,6 +118,18 @@ class TestPlanner:
                 active=True,
                 prerequisites=("scope_snapshot", "egress_allowlist", "rate_limit", "approval"),
             ))
+        elif asset.asset_type == AssetType.TECHNOLOGY:
+            tests.append(PlannedTest(
+                **common,
+                test_id=f"{asset.id}:tech-review",
+                title=f"Review CVEs & hardening for {asset.display_value}",
+                stage="vulnerability_checks",
+                tool_id="cve_matcher",
+                rationale="Fingerprinted technology stack should be cross-checked against local CVE/KEV advisories and OWASP configuration controls.",
+                priority=base_priority + 1,
+                active=False,
+                prerequisites=("version_confirmation", "local_cve_catalog"),
+            ))
         return tests
 
 
