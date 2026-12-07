@@ -35,11 +35,35 @@ def review_finding(
     actor: str = "analyst",
 ) -> dict:
     """Apply an analyst decision; scanner output alone can never verify a finding."""
-    if new_status not in _REVIEWABLE_STATUSES:
+    if not isinstance(new_status, FindingStatus) or new_status not in _REVIEWABLE_STATUSES:
         raise ValueError("Unsupported analyst review status")
-    reason = RedactionEngine().redact_text(str(review_reason or "").strip())[:2000]
+    if not isinstance(finding_id, str) or not finding_id.strip():
+        raise ValueError("Finding ID is required")
+    if not isinstance(review_reason, str):
+        raise ValueError("A non-empty analyst review reason is required")
+    reason = RedactionEngine().redact_text(review_reason.strip())[:2000]
     if not reason:
         raise ValueError("A non-empty analyst review reason is required")
+
+    optional_text = {
+        "actual_behavior": actual_behavior,
+        "expected_behavior": expected_behavior,
+        "reproduction_steps_md": reproduction_steps_md,
+        "remediation_md": remediation_md,
+        "actor": actor,
+    }
+    limits = {
+        "actual_behavior": 4000,
+        "expected_behavior": 4000,
+        "reproduction_steps_md": 8000,
+        "remediation_md": 8000,
+        "actor": 80,
+    }
+    for field, value in optional_text.items():
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{field} must be text")
+        if isinstance(value, str) and len(value) > limits[field]:
+            raise ValueError(f"{field} exceeds the {limits[field]} character limit")
 
     finding = finding_repo.get(finding_id)
     if finding is None:
@@ -69,10 +93,17 @@ def review_finding(
         raise ValueError("No readable, program-owned evidence is linked to this finding")
 
     clean = RedactionEngine()
-    actual = clean.redact_text(actual_behavior or "")[:4000] or None
-    expected = clean.redact_text(expected_behavior or "")[:4000] or None
-    reproduction = clean.redact_text(reproduction_steps_md or "")[:8000] or None
-    remediation = clean.redact_text(remediation_md or "")[:8000] or None
+    # An omitted field means "leave the previous analyst note unchanged". An
+    # explicit empty string clears it. This prevents a status-only transition
+    # from silently erasing the review record.
+    actual_source = finding.actual_behavior if actual_behavior is None else actual_behavior
+    expected_source = finding.expected_behavior if expected_behavior is None else expected_behavior
+    reproduction_source = finding.reproduction_steps_md if reproduction_steps_md is None else reproduction_steps_md
+    remediation_source = finding.remediation_md if remediation_md is None else remediation_md
+    actual = clean.redact_text(actual_source or "")[:4000] or None
+    expected = clean.redact_text(expected_source or "")[:4000] or None
+    reproduction = clean.redact_text(reproduction_source or "")[:8000] or None
+    remediation = clean.redact_text(remediation_source or "")[:8000] or None
 
     finding_repo.update_review(
         finding_id,
@@ -86,7 +117,7 @@ def review_finding(
 
     if audit_repo is not None:
         audit_repo.log(AuditEvent(
-            actor=clean.redact_text(actor or "analyst")[:80],
+            actor=clean.redact_text(actor.strip() or "analyst")[:80],
             action=AuditEventType.FINDING_STATUS_CHANGED,
             entity_type="finding",
             entity_id=finding_id,
