@@ -2,9 +2,40 @@
 import json
 import re
 from typing import Any, Dict, List
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from nextrace.adapters.base import ToolAdapter
+
+
+_URL_PATTERN = re.compile(r"""["']((?:https?://[^"'\\s<>]+|/[^"'\\s<>]+))["']""", re.IGNORECASE)
+_API_HINT = re.compile(r"(?:/api(?:/|$)|/graphql(?:/|$)|/v[0-9]+(?:/|$)|/rest(?:/|$))", re.IGNORECASE)
+
+
+def _extract_referenced_urls(body: str, base_url: str, limit: int = 200) -> List[Dict[str, str]]:
+    """Extract bounded references from captured response text; never fetches them."""
+    if not isinstance(body, str) or not body:
+        return []
+    base = urlsplit(base_url)
+    if base.scheme not in ("http", "https") or not base.hostname:
+        return []
+    found: Dict[str, str] = {}
+    for match in _URL_PATTERN.finditer(body[:1_000_000]):
+        raw = match.group(1).strip()
+        if raw.startswith("//"):
+            raw = base.scheme + ":" + raw
+        absolute = urljoin(base_url, raw)
+        parsed = urlsplit(absolute)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+            continue
+        if len(absolute) > 4096:
+            continue
+        kind = "js_file" if parsed.path.lower().endswith(".js") else (
+            "endpoint" if _API_HINT.search(parsed.path) else "url"
+        )
+        found.setdefault(absolute, kind)
+        if len(found) >= limit:
+            break
+    return [{"value": url, "asset_type": kind} for url, kind in found.items()]
 
 
 class KatanaAdapter(ToolAdapter):
@@ -77,4 +108,13 @@ class KatanaAdapter(ToolAdapter):
             results.append({"asset_type": "url", "value": url, "source": "katana",
                             "method": request.get("method"), "status_code": row.get("status_code"),
                             "evidence_type": "crawler_observation"})
+            response = row.get("response") if isinstance(row.get("response"), dict) else {}
+            body = response.get("body") or response.get("raw") or row.get("body")
+            for reference in _extract_referenced_urls(body, url):
+                ref_url = reference["value"]
+                if ref_url in seen:
+                    continue
+                seen.add(ref_url)
+                results.append({**reference, "source": "katana_response_parse",
+                                "evidence_type": "offline_response_reference"})
         return results
