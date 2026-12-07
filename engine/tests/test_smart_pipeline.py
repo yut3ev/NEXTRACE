@@ -1,10 +1,11 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 
 import pytest
 
-from nextrace.domain.enums import AssetType, MatcherType, ScopeRuleType, ScopeStatus
+from nextrace.domain.enums import AssetType, JobStatus, MatcherType, ScopeRuleType, ScopeStatus
 from nextrace.domain.models import Asset, Program, ScopeRule
 from nextrace.ipc.dispatcher import CommandDispatcher
 from nextrace.ipc.protocol import IPCRequest
@@ -120,5 +121,76 @@ def test_smart_pipeline_runs_5_stages_and_prioritizes_targets():
             ))
             assert summary_resp.success is True
             assert summary_resp.data["counts"]["cisa_kev_alerts"] >= 1
+        finally:
+            db.close()
+
+
+
+def test_active_pipeline_chains_typed_outputs_between_dns_http_and_crawl_stages(monkeypatch):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db, dispatcher, prog, store = _setup(Path(tmpdir))
+        try:
+            calls = []
+
+            class FakeAdapter:
+                def __init__(self, name):
+                    self.name = name
+
+                def detect(self):
+                    return True
+
+            class FakeRegistry:
+                adapters = {
+                    "dnsx": FakeAdapter("dnsx"),
+                    "httpx": FakeAdapter("httpx"),
+                    "katana": FakeAdapter("katana"),
+                    "ffuf": FakeAdapter("ffuf"),
+                }
+
+            class FakeOrchestrator:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def run_adapter_job_sync(self, job, adapter, targets):
+                    calls.append((adapter.name, list(targets)))
+                    if adapter.name == "dnsx":
+                        dispatcher.asset_repo.upsert(Asset(
+                            program_id=prog.id, asset_type=AssetType.DOMAIN,
+                            canonical_value="www.example.com", display_value="www.example.com",
+                            scope_status=ScopeStatus.IN_SCOPE,
+                        ))
+                    elif adapter.name == "httpx":
+                        dispatcher.asset_repo.upsert(Asset(
+                            program_id=prog.id, asset_type=AssetType.URL,
+                            canonical_value="https://www.example.com/", display_value="https://www.example.com/",
+                            scope_status=ScopeStatus.IN_SCOPE,
+                        ))
+                    return JobStatus.COMPLETED
+
+            class AllowedEgress:
+                def evaluate(self, activity):
+                    return SimpleNamespace(allowed=True, reason="test boundary verified")
+
+            monkeypatch.setattr("nextrace.jobs.smart_pipeline.JobOrchestrator", FakeOrchestrator)
+            monkeypatch.setattr("nextrace.jobs.smart_pipeline.NetworkEgressPolicy", AllowedEgress)
+
+            pipeline = SmartAssessmentPipeline(
+                dispatcher.scope_repo, dispatcher.asset_repo, dispatcher.job_repo, dispatcher.finding_repo,
+                evidence_repo=None, secret_store=store,
+            )
+            pipeline._load_registry = lambda: FakeRegistry()
+            result = pipeline.run(
+                prog, "example.com", osint_providers=[], include_active=True,
+                active_approved=True, run_subfinder=False,
+                path_discovery_config={"wordlist_path": "/tmp/authorized-wordlist.txt", "rate_limit": 1},
+            )
+
+            assert calls == [
+                ("dnsx", ["example.com"]),
+                ("httpx", ["www.example.com"]),
+                ("katana", ["https://www.example.com/"]),
+                ("ffuf", ["https://www.example.com/"]),
+            ]
+            assert result["stages"][2]["status"] == "completed"
         finally:
             db.close()

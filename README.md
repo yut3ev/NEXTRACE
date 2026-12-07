@@ -136,7 +136,8 @@ The standards catalog is curated (10 controls), not the complete OWASP standards
 
 The desktop shell is React + TypeScript + Vite inside Tauri v2. The local engine is Python and communicates through a bounded NDJSON sidecar protocol. The detailed engineering material stays in `docs/` for contributors who need it:
 
-- [Architecture](docs/architecture.md)
+- [Recon engine audit and rebuild roadmap](docs/RECON_ENGINE_AUDIT.md)
+  - [Architecture](docs/architecture.md)
 - [Security boundaries](docs/SECURITY_BOUNDARIES.md)
 - [Integrations](docs/INTEGRATIONS.md)
 - [Packaging](docs/packaging.md)

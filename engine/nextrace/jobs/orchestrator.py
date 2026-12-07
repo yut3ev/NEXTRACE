@@ -261,10 +261,17 @@ class JobOrchestrator:
                     except ValueError:
                         atype = AssetType.DOMAIN
 
+                    # Preserve URL path identity for endpoint/JS assets. ScopeGuard's
+                    # canonical_host is intentionally host-only; using it as the asset
+                    # key would collapse every discovered route on a host into one asset.
+                    canonical_asset_value = (
+                        val if atype in {AssetType.URL, AssetType.ENDPOINT, AssetType.JS_FILE}
+                        else dec.canonical_host if dec.canonical_host != "invalid" else val
+                    )
                     asset = Asset(
                         program_id=job.program_id,
                         asset_type=atype,
-                        canonical_value=dec.canonical_host if dec.canonical_host != "invalid" else val,
+                        canonical_value=canonical_asset_value,
                         display_value=val,
                         scope_status=dec.status,
                     )
