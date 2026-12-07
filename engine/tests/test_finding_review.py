@@ -78,6 +78,56 @@ def test_verified_finding_requires_evidence_behavior_and_reproduction():
             db.close()
 
 
+def test_status_only_review_preserves_existing_review_details_and_redacts_secrets():
+    with tempfile.TemporaryDirectory() as tmp:
+        db, program, findings, evidence, audit = _repos(Path(tmp))
+        try:
+            finding = findings.create(Finding(
+                program_id=program.id,
+                title="Potential header issue",
+                category="headers",
+                severity=Severity.LOW,
+                status=FindingStatus.NEEDS_REVIEW,
+                actual_behavior="Authorization: Bearer abc.def.ghi",
+                expected_behavior="No authorization header exposed",
+                reproduction_steps_md="1. Open the controlled fixture",
+                remediation_md="Remove the exposed header",
+            ))
+            result = review_finding(
+                finding.id, FindingStatus.FALSE_POSITIVE, "Validated against fixture",
+                finding_repo=findings, evidence_repo=evidence,
+            )
+            stored = findings.get(finding.id)
+            assert result["status"] == "false_positive"
+            assert stored.actual_behavior == "Authorization: Bearer [REDACTED_TOKEN]"
+            assert stored.expected_behavior == "No authorization header exposed"
+            assert stored.reproduction_steps_md == "1. Open the controlled fixture"
+            assert stored.remediation_md == "Remove the exposed header"
+        finally:
+            db.close()
+
+
+def test_review_rejects_non_text_fields_before_persistence():
+    with tempfile.TemporaryDirectory() as tmp:
+        db, program, findings, evidence, audit = _repos(Path(tmp))
+        try:
+            finding = findings.create(Finding(
+                program_id=program.id,
+                title="Potential header issue",
+                category="headers",
+                severity=Severity.LOW,
+            ))
+            with pytest.raises(ValueError, match="actual_behavior must be text"):
+                review_finding(
+                    finding.id, FindingStatus.NEEDS_REVIEW, "Reviewed",
+                    finding_repo=findings, evidence_repo=evidence,
+                    actual_behavior={"unexpected": "object"},
+                )
+            assert findings.get(finding.id).status == FindingStatus.CANDIDATE
+        finally:
+            db.close()
+
+
 def test_false_positive_requires_reason_and_persists_analyst_decision():
     with tempfile.TemporaryDirectory() as tmp:
         db, program, findings, evidence, audit = _repos(Path(tmp))
