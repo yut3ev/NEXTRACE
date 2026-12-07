@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from nextrace.adapters.httpx import HttpxAdapter
@@ -5,6 +6,7 @@ from nextrace.adapters.dnsx import DnsxAdapter
 from nextrace.adapters.registry import ToolRegistry
 from nextrace.adapters.subfinder import SubfinderAdapter
 from nextrace.adapters.katana import KatanaAdapter
+from nextrace.adapters.ffuf import FfufAdapter
 
 
 def test_subfinder_adapter_argv_and_parsing():
@@ -295,3 +297,31 @@ def test_katana_js_extractor_enforces_output_limit_and_body_bound():
     assert _extract_js_bundle_references(
         oversized, "https://app.example.com/app.js"
     ) == []
+
+
+def test_ffuf_adapter_enforces_bounded_wordlist_rate_and_target_shape(tmp_path):
+    wordlist = tmp_path / "paths.txt"
+    wordlist.write_text("admin\napi\nhealth\n", encoding="utf-8")
+    adapter = FfufAdapter(custom_path="/fake/path/ffuf")
+    config = {"wordlist_path": str(wordlist), "rate_limit": 2, "timeout": 120}
+    argv = adapter.build_argv(["https://app.example.com/"], config)
+    assert argv[0] == "/fake/path/ffuf"
+    assert "-rate" in argv and "2" in argv
+    assert "https://app.example.com/FUZZ" in argv
+
+    import pytest
+    with pytest.raises(ValueError, match="query, or fragment"):
+        adapter.build_argv(["https://app.example.com/?token=secret"], config)
+    with pytest.raises(ValueError, match="rate_limit"):
+        adapter.validate_config({**config, "rate_limit": 4})
+
+
+def test_ffuf_parser_caps_results_and_rejects_malformed_rows():
+    adapter = FfufAdapter(custom_path="/fake/path/ffuf")
+    rows = [
+        {"url": "https://app.example.com/path-%d" % index, "status": 200, "length": 10}
+        for index in range(adapter.MAX_RESULTS + 5)
+    ]
+    rows.extend([{"url": "javascript:alert(1)", "status": 200}, None])
+    parsed = adapter.parse_output(json.dumps({"results": rows}), "")
+    assert len(parsed) == adapter.MAX_RESULTS
