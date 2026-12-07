@@ -229,7 +229,6 @@ class HardenedHttpClient:
                     https_factory,
                     req,
                     context=context,
-                    check_hostname=context.check_hostname,
                 )
 
         # Empty ProxyHandler disables ambient HTTP(S)_PROXY settings; a proxy
@@ -238,7 +237,7 @@ class HardenedHttpClient:
             urllib.request.ProxyHandler({}),
             NoRedirectHandler(),
             PinnedHTTPHandler(),
-            PinnedHTTPSHandler(context=context, check_hostname=context.check_hostname),
+            PinnedHTTPSHandler(context=context),
         )
 
     def request(

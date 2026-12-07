@@ -305,6 +305,7 @@ class SmartAssessmentPipeline:
             self._emit(job.id, "warning", "STAGE_3_APPROVAL_REQUIRED", "Active probing blocked: explicit user approval not granted.")
         else:
             # 3A: Built-in cross-platform Scoped Security Auditor via HardenedHttpClient
+            live_audit_error: Optional[str] = None
             if self.evidence_repo is not None:
                 try:
                     auditor = LiveSecurityAuditor(
@@ -327,7 +328,8 @@ class SmartAssessmentPipeline:
                         f"{live_audit_findings} candidate findings, {len(live_res['technologies'])} tech detected.",
                     )
                 except Exception as exc:
-                    self._emit(job.id, "warning", "STAGE_3_BUILT_IN_AUDIT_WARNING", f"Built-in live auditor error: {exc}")
+                    live_audit_error = self.redactor.redact_text(str(exc))
+                    self._emit(job.id, "warning", "STAGE_3_BUILT_IN_AUDIT_WARNING", f"Built-in live auditor error: {live_audit_error}")
 
             # 3B: External adapters if egress policy is verified and binaries are installed
             if egress_decision.allowed:
@@ -354,7 +356,11 @@ class SmartAssessmentPipeline:
                 "detail": (
                     f"Executed: {', '.join(active_tools_ran)} ({live_audit_findings} live candidate findings)."
                     if active_tools_ran
-                    else f"Fail-closed: {egress_decision.reason}"
+                    else (
+                        f"Built-in live auditor failed: {live_audit_error}"
+                        if live_audit_error
+                        else f"Fail-closed: {egress_decision.reason}"
+                    )
                 ),
             })
             self._emit(job.id, "info", "STAGE_3_ACTIVE_DONE", stages[-1]["detail"])
