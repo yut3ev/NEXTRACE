@@ -20,6 +20,7 @@ from nextrace.analysis.iac_auditor import audit_iac_files
 from nextrace.analysis.js_analyzer import analyze_js_bundles
 from nextrace.analysis.jwt_analyzer import analyze_jwts
 from nextrace.analysis.oauth_logic_auditor import audit_oauth_and_business_logic_har
+from nextrace.analysis.param_discovery import discover_parameters_from_assets
 from nextrace.analysis.sast_analyzer import analyze_source_sast
 from nextrace.analysis.surface_graph import build_attack_surface_graph
 from nextrace.analysis.tech_fingerprint import fingerprint_from_har
@@ -39,6 +40,7 @@ from nextrace.domain.enums import (
     Severity,
 )
 from nextrace.domain.models import AuditEvent, Finding, Job, JobEvent, Program, ScopeRule
+from nextrace.findings.cvss import calculate_cvss_v31, estimate_cvss_for_finding
 from nextrace.findings.dedup import DuplicateDetector
 from nextrace.findings.taxonomy import finding_taxonomy
 from nextrace.http.client import ScopeDenialError
@@ -50,6 +52,7 @@ from nextrace.http.replay_lab import ScopedReplayLab
 from nextrace.ipc.protocol import IPCError, IPCRequest, IPCResponse
 from nextrace.jobs.orchestrator import JobOrchestrator
 from nextrace.jobs.smart_pipeline import SmartAssessmentPipeline, score_and_prioritize_program
+from nextrace.osint.ip_asn_intel import enrich_dns_and_asn
 from nextrace.osint.providers import OSINTAggregator
 from nextrace.planning.test_planner import TestPlanner, planned_test_to_dict
 from nextrace.reporting.generator import ReportGenerator
@@ -139,6 +142,7 @@ class CommandDispatcher:
             "osint.providers": self._cmd_osint_providers,
             "osint.configure_key": self._cmd_osint_configure_key,
             "osint.query": self._cmd_osint_query,
+            "osint.ip_asn_intel": self._cmd_osint_ip_asn_intel,
             "analysis.js_offline": self._cmd_analysis_js_offline,
             "analysis.har_audit": self._cmd_analysis_har_audit,
             "analysis.tech_fingerprint": self._cmd_analysis_tech_fingerprint,
@@ -154,6 +158,8 @@ class CommandDispatcher:
             "analysis.cicd_audit": self._cmd_analysis_cicd_audit,
             "analysis.web_surface_audit": self._cmd_analysis_web_surface_audit,
             "analysis.dns_email_audit": self._cmd_analysis_dns_email_audit,
+            "analysis.param_discovery": self._cmd_analysis_param_discovery,
+            "findings.cvss": self._cmd_findings_cvss,
             "lab.auth_compare": self._cmd_lab_auth_compare,
             "lab.auth_matrix_batch": self._cmd_lab_auth_matrix_batch,
             "audit.live_posture": self._cmd_audit_live_posture,
@@ -2076,3 +2082,47 @@ class CommandDispatcher:
             )
         except PermissionError as err:
             raise IPCError("SCOPE_DENIED", str(err)) from err
+
+    def _cmd_osint_ip_asn_intel(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        target = str(payload.get("target") or "").strip()
+        if not target:
+            raise IPCError("INVALID_ARGUMENTS", "target is required")
+        guard = None
+        if program_id is not None:
+            if self.program_repo.get(str(program_id)) is None:
+                raise IPCError("NOT_FOUND", "Program does not exist")
+            guard = ScopeGuard(self.scope_repo.list_by_program(str(program_id)))
+        try:
+            return enrich_dns_and_asn(
+                target=target,
+                program_id=str(program_id) if program_id else None,
+                scope_guard=guard,
+                asset_repo=self.asset_repo if program_id else None,
+                persist=bool(payload.get("persist", True)) and bool(program_id),
+            )
+        except PermissionError as err:
+            raise IPCError("SCOPE_DENIED", str(err)) from err
+
+    def _cmd_analysis_param_discovery(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        program_id = payload.get("program_id")
+        assets = []
+        if program_id is not None:
+            if self.program_repo.get(str(program_id)) is None:
+                raise IPCError("NOT_FOUND", "Program does not exist")
+            assets = self.asset_repo.list_by_program(str(program_id))
+        extra_urls = payload.get("urls") or []
+        if not isinstance(extra_urls, list):
+            raise IPCError("INVALID_ARGUMENTS", "urls must be an array of strings")
+        return discover_parameters_from_assets(assets, [str(u) for u in extra_urls[:500]])
+
+    def _cmd_findings_cvss(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        vector = payload.get("vector")
+        if isinstance(vector, str) and vector.strip():
+            try:
+                return calculate_cvss_v31(vector)
+            except ValueError as err:
+                raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+        category = str(payload.get("category") or "")
+        severity = str(payload.get("severity") or "medium")
+        return estimate_cvss_for_finding(category, severity)

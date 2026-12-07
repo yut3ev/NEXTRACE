@@ -209,3 +209,9 @@
 - [x] Added bounded Same-Origin Link & Form Discovery Crawler inside `LiveSecurityAuditor` (`engine/nextrace/http/live_auditor.py`) detecting missing CSRF tokens on state-changing forms, HTTP password forms, and stack-trace/SQL error leakage.
 - [x] Chained automatic TLS Certificate/Cipher Posture and DNS/Email Security checks into `LiveSecurityAuditor` and populated actionable `remediation_md` on every generated finding.
 - [x] Added `engine/tests/test_stage17_crawler_dns_remediation.py`.
+
+## Stage 18 — 4-Phase Roadmap Completion (DNS/IP/ASN Intel, Parameter Discovery, Sitemap Extraction & CVSS v3.1)
+- [x] Added built-in pure-Python DNS resolver & IP/ASN Intelligence enricher (`engine/nextrace/osint/ip_asn_intel.py`) + IPC `osint.ip_asn_intel`.
+- [x] Added passive Parameter Discovery & Risk-Bucket Classifier (`engine/nextrace/analysis/param_discovery.py`) + IPC `analysis.param_discovery` and safe `sitemap.xml` `<loc>` URL extraction in `LiveSecurityAuditor`.
+- [x] Added official FIRST CVSS v3.1 Base Score Calculator & Vector Serializer (`engine/nextrace/findings/cvss.py`) + IPC `findings.cvss` + automatic CVSS v3.1 integration in Markdown & JSON reports.
+- [x] Added `engine/tests/test_stage18_roadmap_completion.py`.

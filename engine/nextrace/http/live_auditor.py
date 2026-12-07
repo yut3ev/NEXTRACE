@@ -59,6 +59,7 @@ _ERROR_LEAK_RE = re.compile(
 )
 _STATIC_EXT_RE = re.compile(r"""\.(?:png|jpe?g|gif|svg|ico|webp|css|woff2?|ttf|eot|pdf|zip|mp4|mp3)$""", re.IGNORECASE)
 _ROBOTS_DISALLOW_RE = re.compile(r"""^\s*Disallow:\s*(/[^\s#]+)""", re.IGNORECASE | re.MULTILINE)
+_SITEMAP_LOC_RE = re.compile(r"""<loc>\s*(https?://[^<\s]+)\s*</loc>""", re.IGNORECASE)
 _SENSITIVE_PATH_RE = re.compile(r"""/(?:admin|internal|debug|metrics|actuator|console|backup|private|graphql|staff|manage)""", re.IGNORECASE)
 _SOURCEMAP_RE = re.compile(r"""//[#@]\s*sourceMappingURL=([^\s'"]+)""", re.IGNORECASE)
 _BENIGN_CORS_ORIGIN = "https://cors-audit-check.invalid"
@@ -436,6 +437,19 @@ class LiveSecurityAuditor:
                                 f"robots.txt listed sensitive administrative/internal paths: {', '.join(sensitive_disallowed[:10])}. Verify access control enforcement.",
                                 p_text[:4000],
                             ))
+                    elif kind == "sitemap":
+                        for sm_url in _SITEMAP_LOC_RE.findall(p_text)[:50]:
+                            if urlsplit(sm_url).netloc.lower() == parsed.netloc.lower() and self.scope_guard.evaluate(sm_url).is_in_scope:
+                                self.asset_repo.upsert(
+                                    Asset(
+                                        program_id=program_id,
+                                        asset_type=AssetType.ENDPOINT,
+                                        canonical_value=sm_url,
+                                        display_value=self.redactor.redact_url(sm_url),
+                                        scope_status=ScopeStatus.IN_SCOPE,
+                                        importance=2,
+                                    )
+                                )
                     elif kind == "openapi" and '"paths"' in p_text:
                         try:
                             imported = OpenAPIImporter(self.asset_repo).import_content(

@@ -5,6 +5,7 @@ import json
 from typing import Any, List
 
 from nextrace.domain.models import Asset, Evidence, Finding, Program, utc_now_iso
+from nextrace.findings.cvss import estimate_cvss_for_finding
 from nextrace.findings.taxonomy import finding_taxonomy
 from nextrace.security.redaction import RedactionEngine
 
@@ -61,8 +62,9 @@ class ReportGenerator:
         # Detailed Findings
         md.append("## 3. Detailed Vulnerability Analyses")
         for i, f in enumerate(findings, 1):
+            cvss = estimate_cvss_for_finding(f.category, f.severity.value)
             md.append(f"### 3.{i} {self.redactor.redact_text(f.title)}")
-            md.append(f"- **Severity:** `{f.severity.value.upper()}` | **Confidence:** `{f.confidence.value}` | **Status:** `{f.status.value}`")
+            md.append(f"- **Severity:** `{f.severity.value.upper()}` | **CVSS v3.1:** `{cvss['base_score']} ({cvss['rating']})` `{cvss['vector']}` | **Confidence:** `{f.confidence.value}` | **Status:** `{f.status.value}`")
             if f.review_reason:
                 md.append(f"- **Verification Trace:** {self.redactor.redact_text(f.review_reason)}")
             md.append("\n#### Impact")
@@ -194,7 +196,14 @@ th {{ background: #111827; }}
             },
             "program": program.model_dump(),
             "assets": [a.model_dump() for a in assets],
-            "findings": [{**f.model_dump(), "taxonomy": finding_taxonomy(f)} for f in findings],
+            "findings": [
+                {
+                    **f.model_dump(),
+                    "taxonomy": finding_taxonomy(f),
+                    "cvss": estimate_cvss_for_finding(f.category, f.severity.value),
+                }
+                for f in findings
+            ],
             "evidence": [e.model_dump() for e in evidence_items],
         }
         return json.dumps(report_data, indent=2)
