@@ -144,6 +144,7 @@ def test_active_pipeline_chains_typed_outputs_between_dns_http_and_crawl_stages(
                     "dnsx": FakeAdapter("dnsx"),
                     "httpx": FakeAdapter("httpx"),
                     "katana": FakeAdapter("katana"),
+                    "ffuf": FakeAdapter("ffuf"),
                 }
 
             class FakeOrchestrator:
@@ -181,12 +182,14 @@ def test_active_pipeline_chains_typed_outputs_between_dns_http_and_crawl_stages(
             result = pipeline.run(
                 prog, "example.com", osint_providers=[], include_active=True,
                 active_approved=True, run_subfinder=False,
+                path_discovery_config={"wordlist_path": "/tmp/authorized-wordlist.txt", "rate_limit": 1},
             )
 
             assert calls == [
                 ("dnsx", ["example.com"]),
                 ("httpx", ["www.example.com"]),
                 ("katana", ["https://www.example.com/"]),
+                ("ffuf", ["https://www.example.com/"]),
             ]
             assert result["stages"][2]["status"] == "completed"
         finally:
