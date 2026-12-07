@@ -279,8 +279,10 @@ def test_multi_format_importers_and_surface_graph_ipc():
 
 def test_local_lab_egress_backend_blocks_public_ips_and_allows_loopback(monkeypatch):
     backend = LocalLabEgressBackend()
-    ok, _ = backend.verify()
-    assert ok is True
+    ok, reason = backend.verify()
+    assert ok is False
+    assert "does not isolate the child process" in reason
+    # Address validation is useful as a helper, but it is not process-level enforcement.
     assert backend.wrap_argv(["httpx", "-u", "http://127.0.0.1:3000"], ["127.0.0.1"]) == ["httpx", "-u", "http://127.0.0.1:3000"]
     assert backend.wrap_argv(["httpx"], ["192.168.1.50", "10.0.0.5"]) == ["httpx"]
 
@@ -290,8 +292,9 @@ def test_local_lab_egress_backend_blocks_public_ips_and_allows_loopback(monkeypa
     monkeypatch.setenv("NEXTRACE_EGRESS_BACKEND", "local_lab")
     policy = NetworkEgressPolicy()
     dec = policy.evaluate("active_http")
-    assert dec.allowed is True
-    assert dec.enforcement == "local-lab-private-only"
+    assert dec.allowed is False
+    assert dec.enforcement == "unavailable"
+    assert "does not isolate the child process" in dec.reason
 
 
 
