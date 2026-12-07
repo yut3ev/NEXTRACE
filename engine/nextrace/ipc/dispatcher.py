@@ -52,7 +52,9 @@ from nextrace.jobs.smart_pipeline import SmartAssessmentPipeline, score_and_prio
 from nextrace.osint.providers import OSINTAggregator
 from nextrace.planning.test_planner import TestPlanner, planned_test_to_dict
 from nextrace.reporting.generator import ReportGenerator
+from nextrace.scope.canonicalizer import ScopeCanonicalizationError, parse_and_canonicalize_target
 from nextrace.scope.guard import ScopeGuard
+from nextrace.scope.matcher import normalize_domain_pattern
 from nextrace.security.egress import NetworkEgressPolicy
 from nextrace.security.redaction import RedactionEngine
 from nextrace.security.secrets import SecretStore
@@ -310,14 +312,26 @@ class CommandDispatcher:
             if not 1 <= port <= 65535:
                 raise IPCError("INVALID_ARGUMENTS", "port must be an integer between 1 and 65535")
 
+        clean_pattern = pattern.strip()
+        wildcard_flag = bool(payload.get("wildcard", False)) if matcher_type == MatcherType.DOMAIN else False
+        try:
+            if matcher_type == MatcherType.DOMAIN:
+                canon_host, pattern_wild = normalize_domain_pattern(clean_pattern)
+                wildcard_flag = wildcard_flag or pattern_wild
+                clean_pattern = f"*.{canon_host}" if pattern_wild else canon_host
+            elif matcher_type == MatcherType.URL_PREFIX:
+                parse_and_canonicalize_target(clean_pattern)
+        except ScopeCanonicalizationError as err:
+            raise IPCError("INVALID_ARGUMENTS", str(err)) from err
+
         rule = ScopeRule(
             program_id=pid,
             rule_type=rule_type,
             matcher_type=matcher_type,
-            pattern=pattern.strip(),
+            pattern=clean_pattern,
             scheme=scheme,
             port=port,
-            wildcard=bool(payload.get("wildcard", False)) if matcher_type == MatcherType.DOMAIN else False,
+            wildcard=wildcard_flag,
             notes=payload.get("notes"),
         )
         created = self.scope_repo.create(rule)

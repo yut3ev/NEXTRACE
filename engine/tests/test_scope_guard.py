@@ -117,6 +117,30 @@ def test_scope_guard_exclusion_precedence():
     assert "Target matched explicit exclusion rule" in admin_decision.denial_reason
 
 
+def test_scope_guard_normalizes_url_pasted_as_domain_rule():
+    """Pasting a full URL or trailing slash into a DOMAIN rule must not crash IDNA encoding."""
+    rules = [
+        ScopeRule(
+            program_id="p1",
+            rule_type=ScopeRuleType.INCLUDE,
+            matcher_type=MatcherType.DOMAIN,
+            pattern="https://www.example.edu.eg/",
+            wildcard=False,
+        ),
+        ScopeRule(
+            program_id="p1",
+            rule_type=ScopeRuleType.INCLUDE,
+            matcher_type=MatcherType.DOMAIN,
+            pattern="api.example.edu.eg/",
+            wildcard=False,
+        ),
+    ]
+    guard = ScopeGuard(rules)
+    assert guard.evaluate("https://www.example.edu.eg/login").is_in_scope is True
+    assert guard.evaluate("api.example.edu.eg").is_in_scope is True
+    assert guard.evaluate("evil.example.edu.eg").is_in_scope is False
+
+
 def test_scope_guard_redirect_validation():
     rules = [
         ScopeRule(

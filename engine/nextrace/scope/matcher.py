@@ -1,9 +1,38 @@
 import ipaddress
 from typing import Optional
+from urllib.parse import urlsplit
 
 from nextrace.domain.enums import MatcherType
 from nextrace.domain.models import ScopeRule
 from nextrace.scope.canonicalizer import canonicalize_host, parse_and_canonicalize_target
+
+
+def normalize_domain_pattern(pattern: str) -> tuple[str, bool]:
+    """Extracts a clean canonical domain pattern and wildcard flag from user input.
+
+    Handles users pasting full URLs (e.g. 'https://www.example.com/') or trailing
+    slashes ('example.com/') into a DOMAIN rule without crashing IDNA encoding.
+    """
+    raw = pattern.strip().lower()
+    is_wild = False
+    if raw.startswith("*."):
+        is_wild = True
+        raw = raw[2:]
+    if "://" in raw:
+        parts = urlsplit(raw)
+        raw = parts.hostname or ""
+    elif "/" in raw:
+        raw = raw.split("/", 1)[0]
+    if raw.startswith("*."):
+        is_wild = True
+        raw = raw[2:]
+    # Strip optional :port on non-IPv6 hostnames
+    if ":" in raw and not raw.startswith("[") and raw.count(":") == 1:
+        host_part, port_part = raw.rsplit(":", 1)
+        if port_part.isdigit():
+            raw = host_part
+    canon = canonicalize_host(raw)
+    return canon, is_wild
 
 
 def matches_domain(target_host: str, pattern: str, wildcard: bool) -> bool:
@@ -13,11 +42,8 @@ def matches_domain(target_host: str, pattern: str, wildcard: bool) -> bool:
     'evil-example.com' or 'example.com.evil.test'.
     """
     canon_target = canonicalize_host(target_host)
-    raw_pattern = pattern.strip().lower()
-    if raw_pattern.startswith("*."):
-        wildcard = True
-        raw_pattern = raw_pattern[2:]
-    canon_pattern = canonicalize_host(raw_pattern)
+    canon_pattern, pattern_wild = normalize_domain_pattern(pattern)
+    wildcard = wildcard or pattern_wild
 
     # Exact match
     if canon_target == canon_pattern:
