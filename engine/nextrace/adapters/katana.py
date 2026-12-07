@@ -10,6 +10,87 @@ from nextrace.adapters.base import ToolAdapter
 _URL_PATTERN = re.compile(r"""["']((?:https?://[^"'\s<>]+|/[^"'\s<>]+))["']""", re.IGNORECASE)
 _API_HINT = re.compile(r"(?:/api(?:/|$)|/graphql(?:/|$)|/v[0-9]+(?:/|$)|/rest(?:/|$))", re.IGNORECASE)
 
+_JS_STRING_PATTERN = re.compile(r"""(["'])([^"'\\r\\n]{1,4096})\\1""")
+_JS_REQUEST_PATTERN = re.compile(
+    r"""(?:fetch|axios\\.(?:get|post|put|patch|delete)|\\.open)\\s*\\(\\s*["']([^"']{1,4096})["']""",
+    re.IGNORECASE,
+)
+_JS_ROUTE_ASSIGNMENT_PATTERN = re.compile(
+    r"""(?:url|uri|endpoint|apiUrl|baseURL|route)\\s*[:=]\\s*["']([^"']{1,4096})["']""",
+    re.IGNORECASE,
+)
+_SOURCE_MAP_PATTERN = re.compile(r"sourceMappingURL\\s*=\\s*([^\\s*]+)", re.IGNORECASE)
+
+
+def _normalize_offline_reference(raw: str, base_url: str) -> str:
+    """Normalize a literal URL/path without permitting non-HTTP schemes or // hosts."""
+    raw = raw.strip()
+    if not raw or raw.startswith("//") or raw.startswith("#"):
+        return ""
+    if raw.startswith(("javascript:", "data:", "blob:", "file:")):
+        return ""
+    if not (raw.startswith("/") or raw.startswith("./") or raw.startswith("../")
+            or raw.lower().startswith(("http://", "https://"))):
+        return ""
+    try:
+        absolute = urljoin(base_url, raw)
+        parsed = urlsplit(absolute)
+    except (TypeError, ValueError):
+        return ""
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username or parsed.password or len(absolute) > 4096):
+        return ""
+    return absolute
+
+
+def _extract_js_bundle_references(
+    body: str, base_url: str, limit: int = 200
+) -> List[Dict[str, str]]:
+    """Extract static route/URL literals from captured JS; never downloads bundles or maps."""
+    if not isinstance(body, str) or not body or not isinstance(limit, int) or limit <= 0:
+        return []
+    try:
+        base = urlsplit(base_url)
+    except (TypeError, ValueError):
+        return []
+    if base.scheme not in ("http", "https") or not base.hostname:
+        return []
+
+    bounded_body = body[:1_000_000]
+    source_map_match = _SOURCE_MAP_PATTERN.search(bounded_body)
+    source_map_reference = source_map_match.group(1).strip("'\\\"") if source_map_match else None
+
+    candidates = []
+    candidates.extend(match.group(1) for match in _JS_REQUEST_PATTERN.finditer(bounded_body))
+    candidates.extend(match.group(1) for match in _JS_ROUTE_ASSIGNMENT_PATTERN.finditer(bounded_body))
+    # Also accept explicit URL/path literals and API-like paths, not arbitrary JS strings.
+    for match in _JS_STRING_PATTERN.finditer(bounded_body):
+        value = match.group(2).strip()
+        if (value.lower().startswith(("http://", "https://"))
+                or value.startswith(("/", "./", "../"))
+                or _API_HINT.search(value)):
+            candidates.append(value)
+
+    found: Dict[str, str] = {}
+    for raw in candidates:
+        absolute = _normalize_offline_reference(raw, base_url)
+        if not absolute:
+            continue
+        parsed = urlsplit(absolute)
+        kind = "js_file" if parsed.path.lower().endswith(".js") else (
+            "endpoint" if _API_HINT.search(parsed.path) or raw.startswith(("/", "./", "../"))
+            else "url"
+        )
+        found.setdefault(absolute, kind)
+        if len(found) >= limit:
+            break
+
+    results = [{"value": value, "asset_type": kind} for value, kind in found.items()]
+    if source_map_reference:
+        for item in results:
+            item["source_map_reference"] = source_map_reference[:4096]
+    return results
+
 
 def _extract_referenced_urls(body: str, base_url: str, limit: int = 200) -> List[Dict[str, str]]:
     """Extract bounded references from captured response text; never fetches them."""
@@ -110,7 +191,14 @@ class KatanaAdapter(ToolAdapter):
                             "evidence_type": "crawler_observation"})
             response = row.get("response") if isinstance(row.get("response"), dict) else {}
             body = response.get("body") or response.get("raw") or row.get("body")
-            for reference in _extract_referenced_urls(body, url):
+            headers = response.get("headers") if isinstance(response.get("headers"), dict) else {}
+            content_type = str(headers.get("content-type") or headers.get("Content-Type") or "")
+            is_js_bundle = urlsplit(url).path.lower().endswith(".js") or (
+                "javascript" in content_type.lower() or "ecmascript" in content_type.lower()
+            )
+            references = _extract_js_bundle_references(body, url) if is_js_bundle else []
+            references.extend(_extract_referenced_urls(body, url))
+            for reference in references:
                 ref_url = reference["value"]
                 if ref_url in seen:
                     continue
