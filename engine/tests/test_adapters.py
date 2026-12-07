@@ -4,6 +4,7 @@ from nextrace.adapters.httpx import HttpxAdapter
 from nextrace.adapters.dnsx import DnsxAdapter
 from nextrace.adapters.registry import ToolRegistry
 from nextrace.adapters.subfinder import SubfinderAdapter
+from nextrace.adapters.katana import KatanaAdapter
 
 
 def test_subfinder_adapter_argv_and_parsing():
@@ -230,3 +231,21 @@ def test_dnsx_requires_at_least_one_record_type():
             "record_aaaa": False,
             "record_cname": False,
         })
+
+
+def test_katana_extracts_bounded_js_and_api_references_offline():
+    adapter = KatanaAdapter(custom_path="/fake/path/katana")
+    stdout = '''
+    {"url":"https://app.example.com/","status_code":200,
+     "response":{"body":"<script src='/static/app.js'></script> fetch('/api/v2/users'); const gql='/graphql'; const external='https://outside.invalid/ignore';"}}
+    '''
+    parsed = adapter.parse_output(stdout, "")
+    by_value = {item["value"]: item for item in parsed}
+
+    assert "https://app.example.com/" in by_value
+    assert by_value["https://app.example.com/static/app.js"]["asset_type"] == "js_file"
+    assert by_value["https://app.example.com/api/v2/users"]["asset_type"] == "endpoint"
+    assert by_value["https://app.example.com/graphql"]["asset_type"] == "endpoint"
+    assert by_value["https://outside.invalid/ignore"]["asset_type"] == "url"
+    assert all(item["evidence_type"] == "offline_response_reference"
+               for value, item in by_value.items() if value != "https://app.example.com/")
