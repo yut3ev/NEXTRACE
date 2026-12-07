@@ -125,7 +125,11 @@ class LocalLabEgressBackend:
         return bool(addr.is_loopback or addr.is_private)
 
     def verify(self) -> tuple[bool, str]:
-        return True, "Local Lab egress policy active (loopback/RFC1918 targets only; public IPs blocked)"
+        return False, (
+            "LocalLab validates submitted target addresses but does not isolate the child process "
+            "from redirects, secondary connections, or tool-initiated requests. Use an externally "
+            "isolated lab network with a verified OS firewall; active subprocess execution remains fail-closed."
+        )
 
     def wrap_argv(self, argv: Sequence[str], allowed_addresses: Sequence[str]) -> list[str]:
         if not argv or any("\x00" in item for item in argv):
@@ -195,7 +199,7 @@ class NetworkEgressPolicy:
             "active_allowed": decision.allowed,
             "enforcement": decision.enforcement,
             "reason": decision.reason,
-            "supported_backends": ["systemd (Linux; requires verified systemd-run policy)", "local_lab (target-address validation only; not a process firewall)", "windows_firewall (not implemented; fail-closed)"],
+            "supported_backends": ["systemd (Linux; requires verified systemd-run policy)", "local_lab (validation helper only; not accepted as egress enforcement)", "windows_firewall (not implemented; fail-closed)"],
         }
 
     def evaluate(self, network_activity: str | None) -> EgressDecision:
