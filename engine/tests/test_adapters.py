@@ -258,13 +258,14 @@ def test_katana_extracts_static_routes_from_captured_js_bundle_only():
     stdout = '''
     {"url":"https://app.example.com/assets/app.js","status_code":200,
      "response":{"headers":{"content-type":"application/javascript"},
-     "body":"const users = '/api/v3/users'; fetch('/account/profile'); axios.get('https://api.example.com/v1/items'); const label='not a route'; //# sourceMappingURL=app.js.map"}}
+     "body":"const users = '/api/v3/users'; fetch('/account/profile'); axios.get('https://api.example.com/v1/items'); const xhr = new XMLHttpRequest(); xhr.open('GET', '/api/v3/search'); const label='not a route'; //# sourceMappingURL=app.js.map"}}
     '''
     parsed = adapter.parse_output(stdout, "")
     by_value = {item["value"]: item for item in parsed}
     assert "https://app.example.com/api/v3/users" in by_value
     assert "https://app.example.com/account/profile" in by_value
     assert "https://api.example.com/v1/items" in by_value
+    assert "https://app.example.com/api/v3/search" in by_value
     assert "https://app.example.com/not%20a%20route" not in by_value
     extracted = [item for item in parsed if item.get("source") == "katana_response_parse"]
     assert extracted
