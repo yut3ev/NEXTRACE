@@ -326,12 +326,12 @@ def test_windows_firewall_backend_never_claims_admin_is_enforcement(monkeypatch)
 def test_tool_registry_exposes_additive_execution_capability_gate(tmp_path):
     manifest = tmp_path / "tool-manifest.yaml"
     manifest.write_text(
-        "tools:\\n"
-        "  - id: custom-discovery\\n"
-        "    title: Custom Discovery\\n"
-        "    executable: nextrace-tool-that-does-not-exist\\n"
-        "    capability: custom_discovery\\n"
-        "    network_activity: provider_dependent_passive\\n",
+        "tools:\n"
+        "  - id: custom-discovery\n"
+        "    title: Custom Discovery\n"
+        "    executable: nextrace-tool-that-does-not-exist\n"
+        "    capability: custom_discovery\n"
+        "    network_activity: provider_dependent_passive\n",
         encoding="utf-8",
     )
     registry = ToolRegistry(manifest)
