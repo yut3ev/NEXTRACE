@@ -22,8 +22,10 @@ import re
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urljoin, urlsplit
 
+from nextrace.analysis.api_deep_auditor import audit_api_schema_deep
 from nextrace.analysis.csp_dom_auditor import audit_csp_policy
 from nextrace.analysis.js_analyzer import analyze_js_bundles
+from nextrace.analysis.jwt_analyzer import analyze_jwts
 from nextrace.analysis.tech_fingerprint import fingerprint_from_har
 from nextrace.analysis.web_surface_auditor import audit_http_cache_and_headers
 from nextrace.domain.enums import AssetType, Confidence, EvidenceType, FindingStatus, ScopeStatus, Severity
@@ -45,6 +47,9 @@ _SAFE_DISCOVERY_PATHS: tuple[tuple[str, str], ...] = (
 )
 
 _SCRIPT_SRC_RE = re.compile(r"""<script[^>]+src=["']([^"']+\.js(?:\?[^"']*)?)["']""", re.IGNORECASE)
+_ROBOTS_DISALLOW_RE = re.compile(r"""^\s*Disallow:\s*(/[^\s#]+)""", re.IGNORECASE | re.MULTILINE)
+_SENSITIVE_PATH_RE = re.compile(r"""/(?:admin|internal|debug|metrics|actuator|console|backup|private|graphql|staff|manage)""", re.IGNORECASE)
+_SOURCEMAP_RE = re.compile(r"""//[#@]\s*sourceMappingURL=([^\s'"]+)""", re.IGNORECASE)
 _BENIGN_CORS_ORIGIN = "https://cors-audit-check.invalid"
 
 
@@ -72,8 +77,8 @@ class LiveSecurityAuditor:
         if self.client_factory is not None:
             return self.client_factory()
         return HardenedHttpClient(
-            scope_guard=self.scope_guard,
-            timeout_seconds=10.0,
+            scope_rules=self.scope_guard.rules,
+            timeout=10.0,
             max_redirects=3,
             verify_tls=True,
             allow_private_networks=self.allow_private_networks,
@@ -244,6 +249,22 @@ class LiveSecurityAuditor:
                         header_dump,
                     ))
 
+            # Passive JWT Token Audit on response headers & body
+            jwt_blob = "\n".join(f"{k}: {v}" for k, v in dict(resp.headers).items()) + "\n" + body_text[:40_000]
+            jwt_res = analyze_jwts(
+                jwt_blob,
+                program_id=program_id,
+                finding_repo=self.finding_repo,
+                evidence_repo=self.evidence_repo,
+                create_candidates=True,
+            )
+            for j_issue in jwt_res.get("issues", []):
+                created_findings.append({
+                    "title": j_issue["title"],
+                    "category": "authentication_jwt",
+                    "severity": j_issue["severity"],
+                })
+
             # Live Technology Fingerprinting via synthetic 1-entry HAR
             synthetic_har = json.dumps({
                 "log": {
@@ -308,7 +329,33 @@ class LiveSecurityAuditor:
                             summary_json={"collector_name": "LiveSecurityAuditor", "kind": kind, "status": p_resp.status_code},
                         )
                     )
-                    if kind == "openapi" and '"paths"' in p_text:
+                    if kind == "robots":
+                        disallowed = _ROBOTS_DISALLOW_RE.findall(p_text)[:25]
+                        sensitive_disallowed: List[str] = []
+                        for dpath in disallowed:
+                            full_d = urljoin(base_origin, dpath)
+                            if self.scope_guard.evaluate(full_d).is_in_scope:
+                                self.asset_repo.upsert(
+                                    Asset(
+                                        program_id=program_id,
+                                        asset_type=AssetType.ENDPOINT,
+                                        canonical_value=full_d,
+                                        display_value=full_d,
+                                        scope_status=ScopeStatus.IN_SCOPE,
+                                        importance=3 if _SENSITIVE_PATH_RE.search(dpath) else 1,
+                                    )
+                                )
+                                if _SENSITIVE_PATH_RE.search(dpath):
+                                    sensitive_disallowed.append(dpath)
+                        if sensitive_disallowed:
+                            created_findings.append(self._record_candidate(
+                                program_id, saved_ep.id,
+                                f"Sensitive Paths Disclosed in robots.txt ({', '.join(sensitive_disallowed[:4])})",
+                                "info_disclosure", Severity.LOW,
+                                f"robots.txt listed sensitive administrative/internal paths: {', '.join(sensitive_disallowed[:10])}. Verify access control enforcement.",
+                                p_text[:4000],
+                            ))
+                    elif kind == "openapi" and '"paths"' in p_text:
                         try:
                             imported = OpenAPIImporter(self.asset_repo).import_content(
                                 p_text, program_id, self.scope_guard, source_name=path.lstrip("/")
@@ -320,6 +367,19 @@ class LiveSecurityAuditor:
                                 f"API specification at {probe_url} returned HTTP 200 and exposed {len(imported)} endpoint definitions.",
                                 f"URL: {probe_url}\nStatus: {p_resp.status_code}\nExtracted endpoints: {len(imported)}",
                             ))
+                            api_deep = audit_api_schema_deep(
+                                raw_content=p_text,
+                                program_id=program_id,
+                                finding_repo=self.finding_repo,
+                                evidence_repo=self.evidence_repo,
+                                create_candidates=True,
+                            )
+                            for api_issue in api_deep.get("issues", []):
+                                created_findings.append({
+                                    "title": api_issue["title"],
+                                    "category": api_issue.get("category", "api_security"),
+                                    "severity": api_issue["severity"],
+                                })
                         except Exception:
                             pass
 
@@ -338,7 +398,24 @@ class LiveSecurityAuditor:
                     try:
                         js_resp = client.request("GET", js_url)
                         if js_resp.status_code == 200 and js_resp.text:
-                            js_files.append({"name": urlsplit(js_url).path.rsplit("/", 1)[-1] or "bundle.js", "content": js_resp.text[:300_000]})
+                            js_body = js_resp.text[:300_000]
+                            js_name = urlsplit(js_url).path.rsplit("/", 1)[-1] or "bundle.js"
+                            js_files.append({"name": js_name, "content": js_body})
+                            for sm_ref in _SOURCEMAP_RE.findall(js_body)[:2]:
+                                sm_url = urljoin(js_url, sm_ref)
+                                if urlsplit(sm_url).netloc.lower() == parsed.netloc.lower() and self.scope_guard.evaluate(sm_url).is_in_scope:
+                                    try:
+                                        sm_resp = client.request("GET", sm_url)
+                                        if sm_resp.status_code == 200 and sm_resp.body:
+                                            created_findings.append(self._record_candidate(
+                                                program_id, root_asset.id,
+                                                f"Publicly Accessible JavaScript Source Map ({sm_ref})",
+                                                "info_disclosure", Severity.MEDIUM,
+                                                f"Source map at {sm_url} returned HTTP 200 ({len(sm_resp.body)} bytes), exposing original client-side source code.",
+                                                f"Source map URL: {sm_url}\nBytes: {len(sm_resp.body)}",
+                                            ))
+                                    except Exception:
+                                        pass
                     except Exception:
                         continue
                 if js_files:

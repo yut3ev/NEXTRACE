@@ -196,3 +196,10 @@
 - [x] Added passive Web Surface Auditor (`engine/nextrace/analysis/web_surface_auditor.py`) for SSRF sinks, Open Redirects, Web Cache Poisoning/Deception, Host-Header reset surfaces, and CL+TE HTTP Desync ambiguity + IPC `analysis.web_surface_audit` + automatic live response header integration in `LiveSecurityAuditor`.
 - [x] Expanded `synthesize_attack_chains` (`engine/nextrace/analysis/correlation_engine.py`) to 8 multi-step attack chains with category breakdown.
 - [x] Integrated interactive UI audit panels into `apps/desktop/src/pages/TrafficPage.tsx` and added `engine/tests/test_stage15_cloud_cicd_web_surface.py`.
+
+## Stage 16 — Real Live-Scan Runtime Fixes & Deep Auto-Chaining
+- [x] Fixed `HardenedHttpClient` runtime wiring in `LiveSecurityAuditor` and `ScopedReplayLab` (`scope_rules`, `timeout`, `data` body arg, `__enter__`/`__exit__`, `.content` alias).
+- [x] Added private/loopback host guard in `SmartAssessmentPipeline` so public OSINT providers are never queried for `127.0.0.1` / RFC1918 targets.
+- [x] Upgraded `LiveSecurityAuditor` to automatically chain `audit_api_schema_deep` on discovered OpenAPI specs, parse `robots.txt` sensitive paths, probe `.js.map` source maps, and run passive JWT checks.
+- [x] Added `urls` payload support in `_cmd_lab_auth_matrix_batch` and `run_live_audit`/`run_osint` aliases in `_cmd_pipeline_run`.
+- [x] Added real unmocked localhost E2E integration test (`engine/tests/test_stage16_live_end_to_end.py`).

@@ -40,6 +40,10 @@ class HardenedHttpResponse:
     def text(self) -> str:
         return self.body.decode("utf-8", errors="replace")
 
+    @property
+    def content(self) -> bytes:
+        return self.body
+
 
 class HardenedHttpClient:
     """HTTP client that validates every redirect and bounds response memory use."""
@@ -336,3 +340,9 @@ class HardenedHttpClient:
 
     def post(self, url: str, data: Optional[bytes] = None, **kwargs: Any) -> HardenedHttpResponse:
         return self.request("POST", url, data=data, **kwargs)
+
+    def __enter__(self) -> "HardenedHttpClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None

@@ -1519,11 +1519,16 @@ class CommandDispatcher:
             event_sink=self.event_sink,
         )
         try:
+            include_active = bool(
+                payload.get("include_active", False)
+                or payload.get("run_live_audit", False)
+                or payload.get("mode") == "full_authorized"
+            )
             result = pipeline.run(
                 program,
                 target.strip(),
-                osint_providers=providers,
-                include_active=bool(payload.get("include_active", False)),
+                osint_providers=[] if payload.get("run_osint") is False else providers,
+                include_active=include_active,
                 active_approved=bool(payload.get("active_approved", False)),
                 run_subfinder=bool(payload.get("run_subfinder", True)),
                 allow_private_networks=bool(payload.get("allow_private_networks", False)),
@@ -1599,6 +1604,13 @@ class CommandDispatcher:
             raise IPCError("NOT_FOUND", "Program does not exist")
         guard = ScopeGuard(self.scope_repo.list_by_program(program_id))
         endpoints = payload.get("endpoints")
+        if not endpoints and isinstance(payload.get("urls"), list):
+            default_method = str(payload.get("method") or "GET").upper()
+            endpoints = [
+                {"method": default_method, "url": str(u).strip()}
+                for u in payload["urls"]
+                if isinstance(u, str) and str(u).strip()
+            ]
         if not endpoints:
             # Auto-collect up to 15 in-scope HTTP(S) URLs from program assets
             assets = self.asset_repo.list_by_program(program_id)

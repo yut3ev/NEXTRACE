@@ -67,8 +67,8 @@ class ScopedReplayLab:
         if self.client_factory is not None:
             return self.client_factory()
         return HardenedHttpClient(
-            scope_guard=self.scope_guard,
-            timeout_seconds=10.0,
+            scope_rules=self.scope_guard.rules,
+            timeout=10.0,
             max_redirects=3,
             verify_tls=True,
             allow_private_networks=self.allow_private_networks,
@@ -99,14 +99,14 @@ class ScopedReplayLab:
             for idx, profile in enumerate(identities):
                 if not isinstance(profile, dict):
                     raise ValueError("Each identity profile must be an object")
-                label = str(profile.get("label") or f"Identity {idx + 1}").strip()[:60]
+                label = str(profile.get("label") or profile.get("name") or f"Identity {idx + 1}").strip()[:60]
                 raw_headers = profile.get("headers") or {}
                 if not isinstance(raw_headers, dict):
                     raise ValueError(f"Headers for '{label}' must be an object")
                 headers = {str(k): str(v) for k, v in raw_headers.items() if str(k).strip()}
                 kwargs: Dict[str, Any] = {"headers": headers}
                 if body is not None and clean_method in {"POST", "PUT", "PATCH", "DELETE"}:
-                    kwargs["content"] = body.encode("utf-8")
+                    kwargs["data"] = body.encode("utf-8")
 
                 resp = client.request(clean_method, url.strip(), **kwargs)
                 raw_body = resp.text[:100_000]

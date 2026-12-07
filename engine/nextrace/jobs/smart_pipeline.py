@@ -9,6 +9,7 @@ Chains authorized, scope-enforced security assessment stages:
 """
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -42,6 +43,18 @@ _HIGH_VALUE_RULES: tuple[tuple[str, int, str, re.Pattern[str]], ...] = (
     ("graphql_api_surface", 25, "Inspect GraphQL authorization, batching & introspection boundaries", re.compile(r"(?:graphql|\bgql\b)", re.I)),
     ("file_export_surface", 20, "Check path traversal, SSRF & export authorization controls", re.compile(r"/(?:upload|download|export|import|file|proxy|webhook|fetch)", re.I)),
 )
+
+
+def _is_private_or_local_host(host: str) -> bool:
+    """Returns True for localhost, .local/.internal names, or loopback/RFC1918/link-local IPs."""
+    clean = host.strip().lower().rstrip(".")
+    if clean in {"localhost"} or clean.endswith((".local", ".internal", ".localhost", ".lan")):
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+        return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved
+    except ValueError:
+        return False
 
 
 def score_and_prioritize_program(
@@ -216,12 +229,23 @@ class SmartAssessmentPipeline:
         # Stage 2: Deep Passive Discovery (OSINT + Subfinder)
         agg = OSINTAggregator(self.asset_repo, secret_store=self.secret_store, http_get=self.osint_http_get)
         ready_providers = [p["id"] for p in agg.list_providers() if p["ready"]]
-        chosen_providers = [p for p in (osint_providers or ready_providers) if p in ready_providers]
+        is_local_target = _is_private_or_local_host(canonical_host)
+        if osint_providers is not None:
+            chosen_providers = [p for p in osint_providers if p in ready_providers]
+        else:
+            chosen_providers = [] if is_local_target else ready_providers
         osint_persisted = 0
         osint_rejected = 0
         osint_errors = 0
 
-        if chosen_providers:
+        if is_local_target and not chosen_providers:
+            self._emit(
+                job.id,
+                "info",
+                "STAGE_2_OSINT_SKIPPED_LOCAL",
+                f"Skipped public OSINT queries for private/local target '{canonical_host}' to avoid noisy external archive pollution.",
+            )
+        elif chosen_providers:
             try:
                 osint_res = agg.query(program.id, canonical_host, guard, chosen_providers, persist=True)
                 osint_persisted = osint_res["persisted_count"]
@@ -240,7 +264,7 @@ class SmartAssessmentPipeline:
 
         subfinder_ran = False
         registry = self._load_registry()
-        if run_subfinder:
+        if run_subfinder and not is_local_target:
             sub_adapter = registry.adapters.get("subfinder")
             if sub_adapter is not None and sub_adapter.detect():
                 sub_job = Job(program_id=program.id, job_type=JobType.SUBDOMAIN_DISCOVERY, config_json={"timeout": 120})
